@@ -1,14 +1,15 @@
 // Talk Mode (Mantra): push to talk with a Claude Code session. Press Space in the window, speak, press Space again: the
 // words are written down and typed into the chosen session (iTerm2 `write text`, nothing comes to the front, no keystroke
 // into any other app). One switch (v22), AUTO SEND: on = Return is pressed too; off = typed only. Escape cancels
-// everything pending (v21). The window says where we are in one word big enough to read from three metres.
+// everything pending (v21). v23: the session under the title, the microphone and speaker in the settings (gear) and they stay
+// as chosen (Keeper.swift); the bottom is a status line. The window says where we are in one word big enough to read from three metres.
 // `open -g talkmode://show|repeat|cancel`. "Say the Last Answer Again" (menu) plays the last answer (/speak/replay).
 // Debug path (no window): TalkMode --list-sessions; --deliver <id> [--type-only] "text" (only into a throwaway session).
 import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 22
+let VERSION = 23
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -147,29 +148,30 @@ struct Fill: View {
     }
 }
 
-/// the round number of a workflow step
-struct StepNumber: View {
-    let n: Int
+/// the live level of the microphone (read only)
+struct MicLevel: View {
+    @ObservedObject var live = SystemAudioLive.shared
     var body: some View {
-        Text("\(n)").font(.system(size: 13, weight: .bold, design: .rounded)).foregroundStyle(Ink.text)
-            .frame(width: 24, height: 24).overlay(Circle().stroke(Ink.dim, lineWidth: 1))
-    }
-}
-
-struct Cell<V: View>: View {
-    let label: String
-    @ViewBuilder var value: V
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
-            value.font(.system(size: 15, weight: .bold, design: .monospaced))
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.15))
+                if live.levelActive, live.levelDB > -60 {
+                    let d = live.levelDB
+                    RoundedRectangle(cornerRadius: 2).fill(d > -3 ? Color.red : d > -12 ? Color.orange : Ink.green)
+                        .frame(width: g.size.width * CGFloat(max(0, min(1, (d + 60) / 60))))
+                }
+            }
         }
+        .frame(width: 80, height: 5)
+        .accessibilityIdentifier("system-input-level")
+        .accessibilityValue(live.levelActive ? String(format: "%.0f dB", live.levelDB) : "not measured")
     }
 }
 
 // ---------------------------------------------------------------- the window
 struct TopRow: View {
     @AppStorage("onTop") private var onTop = false
+    @ObservedObject var talk = Talk.shared
     var body: some View {
         GeometryReader { tg in ZStack {
             if tg.size.width >= 520 {          // a narrow window has no room for the title between the words (the window is small, not cut)
@@ -186,6 +188,10 @@ struct TopRow: View {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.grey)
                     .frame(width: 22, height: 22)
                     .word("Close window", id: "close") { App.shared.window?.performClose(nil) }
+                Image(systemName: "gearshape.fill").font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(talk.settingsOpen ? Ink.green : Ink.text)
+                    .frame(width: 26, height: 26)
+                    .word("Settings", id: "settings", value: talk.settingsOpen ? "open" : "closed") { talk.toggleSettings() }
             }
             .font(.system(size: 12, weight: .bold, design: .monospaced))
         } }
@@ -196,46 +202,29 @@ struct TopRow: View {
     }
 }
 
-/// ① the sessions: a folder per device (newest activity first), inside each its sessions (newest first)
+/// the session he talks to, under the title: the whole name, a click opens every session by device
 struct SessionPicker: View {
     @ObservedObject var talk: Talk
-
-    func folderTitle(_ f: DeviceFolder) -> String {
-        guard f.online else { return f.name + "  ·  offline" }
-        let n = f.sessions.count
-        return f.name + "  ·  " + String(n) + (n == 1 ? " session" : " sessions")
-    }
-
-    func rowTitle(_ s: Target) -> String {
-        let mark = s.id == talk.target?.id ? "✓ " : ""
-        let tail: String = s.deliverable ? (s.detail.isEmpty ? "" : "  ·  " + s.detail) : "  ·  " + s.reason
-        return mark + s.name + "  ·  " + Roster.ago(s.active) + tail
-    }
-
-    var label: String {
-        guard let t = talk.target else { return "CHOOSE THE SESSION" }
-        return t.device + "  ›  " + t.name
-    }
+    @State private var hot = false
 
     var body: some View {
-        Menu {
-            ForEach(talk.folders) { (f: DeviceFolder) in
-                Menu(folderTitle(f)) { folderItems(f) }
-            }
-            Divider()
-            Button(talk.scanning ? "Looking for sessions…" : "Look for sessions again") { talk.refreshSessions() }
-        } label: {
-            Text(label).foregroundStyle(talk.target == nil ? Ink.amber : Ink.text)
+        VStack(spacing: 3) {
+            Text("TALKING TO" + (talk.target.map { "  ·  " + $0.device } ?? ""))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
+            (Text(talk.target?.name ?? "CHOOSE THE SESSION").foregroundColor(talk.target == nil ? Ink.amber : Ink.text)
+             + Text("  ▾").foregroundColor(Ink.dim))
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         }
-        .menuStyle(.borderlessButton).fixedSize()
-        .accessibilityLabel("Talk to session")
-    }
-
-    @ViewBuilder func folderItems(_ f: DeviceFolder) -> some View {
-        if !f.note.isEmpty { Text(f.note) }
-        ForEach(f.sessions) { (s: Target) in
-            Button(rowTitle(s)) { talk.choose(s) }.disabled(!s.deliverable)
-        }
+        .padding(.horizontal, 18).padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(hot ? 0.12 : 0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.target == nil ? Ink.amber : Color.white.opacity(hot ? 0.55 : 0.25), lineWidth: 1))
+        .contentShape(Rectangle())
+        .onHover { inside in hot = inside; if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+        .onTapGesture { App.shared.popSessions() }
+        .axButton("Talk to session", id: "session", value: talk.target?.name ?? "none") { App.shared.popSessions() }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -270,80 +259,191 @@ struct TakeButton: View {
     }
 }
 
-/// v8: the ENGINES panel: every engine of Voice to Text for the language, big enough for the camera; a click (or ↑ ↓ and
-/// Return while the window is in front) makes it the engine of Voice to Text for that language. Esc closes.
-struct EnginePanel: View {
+/// one engine as Voice to Text's own card (app/EngineCards.swift, the same file as there)
+struct EngineCardView: NSViewRepresentable {
+    let id: String, lang: String, name: String, tag: String, sub: String
+    let usable: Bool, chosen: Bool
+    let pick: () -> Void
+    func makeNSView(context: Context) -> NSView {
+        let box = NSView(), card = EngineCard(id: id, lang: lang)
+        box.addSubview(card)
+        NSLayoutConstraint.activate([card.leadingAnchor.constraint(equalTo: box.leadingAnchor), card.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+                                     card.topAnchor.constraint(equalTo: box.topAnchor)])
+        return box
+    }
+    func updateNSView(_ box: NSView, context: Context) {
+        guard let card = box.subviews.first as? EngineCard else { return }
+        card.name = name; card.pct = tag; card.sub = sub; card.usable = usable; card.chosen = chosen
+        card.toolTip = name + " " + tag + "\n" + sub
+        card.onPick = { _, _ in pick() }
+    }
+}
+
+struct ColumnHeadView: NSViewRepresentable {
+    let letter: String, engine: String, tag: String
+    func makeNSView(context: Context) -> NSView {
+        let box = NSView(), head = ColumnHead(frame: .zero)
+        box.addSubview(head)
+        NSLayoutConstraint.activate([head.leadingAnchor.constraint(equalTo: box.leadingAnchor), head.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+                                     head.topAnchor.constraint(equalTo: box.topAnchor)])
+        return box
+    }
+    func updateNSView(_ box: NSView, context: Context) {
+        guard let head = box.subviews.first as? ColumnHead else { return }
+        head.letter = letter; head.engine = engine; head.pct = tag; head.needsDisplay = true
+    }
+}
+
+/// the ENGINE section of the settings: the next take's engine, the last take's real one, and Voice to Text's two columns
+struct EngineSection: View {
     @ObservedObject var talk: Talk
-    let size: CGFloat
+    static let muted = Color(nsColor: Host.muted)
 
-    func sortWord(_ key: String, _ word: String) -> some View {
-        Text(word).foregroundStyle(talk.engineSort == key ? Ink.green : Ink.grey)
-            .word("Sort by \(word.lowercased())", id: "sort-\(key)", value: talk.engineSort == key ? "on" : "off") { talk.engineSort = key }
-    }
-
-    func row(_ r: EngineRow, _ i: Int) -> some View {
-        let here = i == talk.engineCursor
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 12) {
-                Text(r.selected ? "●" : "○").foregroundStyle(r.selected ? Ink.green : Ink.dim)
-                Text(r.short).fontWeight(.heavy).foregroundStyle(r.available ? Ink.text : Ink.grey)
-                Text(r.secs.map { String(format: "%.1f s", $0) } ?? "no time yet").foregroundStyle(Ink.dim)
-                Text(String(repeating: "★", count: r.stars) + String(repeating: "☆", count: max(0, 5 - r.stars)))
-                    .foregroundStyle(Ink.amber)
-                if let q = r.quality { Text("\(q) %").foregroundStyle(Ink.dim) }
+    func column(_ lang: String, _ letter: String, _ title: String) -> some View {
+        let chosen = talk.engines.first { lang == "hr" ? $0.chosenHR : $0.chosenEN }
+        let head = chosen.map { lang == "hr" ? $0.hr : $0.en }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 13, weight: .bold)).foregroundStyle(EngineSection.muted)
+            ColumnHeadView(letter: letter, engine: head?.name ?? "", tag: head?.tag ?? "").frame(height: 38).padding(.bottom, 4)
+            ForEach(talk.engines) { (e: VoxEngine) in
+                let c = lang == "hr" ? e.hr : e.en
+                EngineCardView(id: e.id, lang: lang, name: c.name, tag: c.tag, sub: e.sub, usable: e.usable,
+                               chosen: lang == "hr" ? e.chosenHR : e.chosenEN) { talk.pickEngine(e.id, lang: lang) }
+                    .frame(height: EngineCard.H)
             }
-            .font(.system(size: size, weight: .semibold, design: .rounded))
-            Text((r.available ? r.credit : "no key or not installed on this Mac") + "  ·  " + r.route)
-                .font(.system(size: max(12, size * 0.55), weight: .medium, design: .monospaced))
-                .foregroundStyle(Ink.dim)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, size * 1.2)
         }
-        .padding(.vertical, 6).padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(r.selected ? Ink.green.opacity(0.12) : Color.clear))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(here ? Ink.text.opacity(0.6) : Color.clear, lineWidth: 1))
-        .contentShape(Rectangle())
-        .onTapGesture { talk.engineCursor = i; if r.available { talk.pickEngine(r.id) } }
-        .axButton("\(r.short), \(r.selected ? "in use" : "not in use")", id: "engine-\(r.id)", value: r.credit) {
-            if r.available { talk.pickEngine(r.id) } }
+        .frame(maxWidth: .infinity)
     }
+
+    func fact(_ title: String, _ text: String, color: Color = Ink.text, id: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
+            Text(text).font(.system(size: 15, weight: .bold)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(id)
+        }
+    }
+
+    var languageWord: String { talk.lang == "hr" ? "Croatian" : talk.lang == "en" ? "English" : "Auto (Croatian and English)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 14) {
-                Text("ENGINES · " + (talk.panelLang == "hr" ? "CROATIAN" : "ENGLISH"))
-                    .font(.system(size: size * 1.2, weight: .black, design: .rounded)).fixedSize()
-                Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    sortWord("best", "BEST"); Text("|").foregroundStyle(Ink.dim)
-                    sortWord("stars", "STARS"); Text("|").foregroundStyle(Ink.dim)
-                    sortWord("time", "TIME")
-                }
-                .font(.system(size: max(13, size * 0.6), weight: .bold, design: .monospaced)).fixedSize()
-                Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(Ink.grey)
-                    .frame(width: 24, height: 24).word("Close the engines", id: "engines-close") { talk.closeEngines() }
+            Text("ENGINE  ·  Vox to Txt").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
+            fact("NEXT TAKE  ·  " + languageWord.uppercased(),
+                 talk.voxUp ? talk.nextEngine : "Vox to Txt is not answering: its own program is tried with \(talk.nextEngine), then MANTRA_VOICE Whisper",
+                 color: talk.voxUp ? Ink.text : Ink.amber, id: "engine-next")
+            if let t = talk.lastEngine {
+                fact("LAST TAKE  ·  " + t.time.formatted(date: .abbreviated, time: .shortened),
+                     t.line + (t.warning.isEmpty ? "" : "\n" + t.warning), color: t.warning.isEmpty ? Ink.text : Ink.amber, id: "engine-last")
+            } else {
+                fact("LAST TAKE", "none yet", color: Ink.dim, id: "engine-last")
             }
-            if !talk.engineNote.isEmpty {
-                Text(talk.engineNote).font(.system(size: max(13, size * 0.6))).foregroundStyle(Ink.amber)
+            if talk.lang == "auto" {
+                Text("Auto has its own engine, chosen in Vox to Txt.").font(.system(size: 12)).foregroundStyle(Ink.amber)
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(Array(talk.engines.enumerated()), id: \.element.id) { (i: Int, r: EngineRow) in
-                            row(r, i).id(r.id)
-                        }
-                    }
+            if !talk.engineNote.isEmpty { Text(talk.engineNote).font(.system(size: 12)).foregroundStyle(Ink.amber) }
+            if !talk.engines.isEmpty {
+                HStack(alignment: .top, spacing: 14) {
+                    column("hr", "H", "Croatian")
+                    column("en", "E", "English")
                 }
-                .onChange(of: talk.engineCursor) { c in
-                    if talk.engines.indices.contains(c) { withAnimation { proxy.scrollTo(talk.engines[c].id) } }
-                }
+                .disabled(!talk.voxUp)
             }
-            Text("↑ ↓ choose  ·  RETURN use it  ·  ESC close  ·  credit from this Mac's own records")
-                .font(.system(size: max(11, size * 0.5), weight: .medium, design: .monospaced)).foregroundStyle(Ink.dim)
+            Text("The language is Vox to Txt's. A card chosen here is chosen in Vox to Txt too.")
+                .font(.system(size: 12)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 22).padding(.vertical, 12)
+    }
+}
+
+/// the gear: the microphone and the speaker (they stay as chosen), and the transcription engine
+struct SettingsPanel: View {
+    @ObservedObject var talk: Talk
+    @ObservedObject var keeper = Keeper.shared
+
+    func group(_ title: String, _ list: [SystemAudio.Device], _ choice: DeviceChoice, input: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
+            ForEach(list) { (d: SystemAudio.Device) in row(d, chosen: d.uid == choice.uid, input: input) }
+            if let u = choice.uid, !list.contains(where: { $0.uid == u }) {
+                Text("●  \(choice.name)  ·  unplugged, comes back by itself").font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Ink.amber).padding(.horizontal, 10).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    func row(_ d: SystemAudio.Device, chosen: Bool, input: Bool) -> some View {
+        HStack(spacing: 10) {
+            Text(chosen ? "●" : "○").foregroundStyle(chosen ? Ink.green : Ink.dim)
+            Text(d.name).fontWeight(chosen ? .bold : .regular).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 15))
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 7).fill(chosen ? Ink.green.opacity(0.12) : Color.clear))
+        .contentShape(Rectangle())
+        .onTapGesture { keeper.pick(d, input: input) }
+        .axButton(d.name, id: (input ? "mic-" : "speaker-") + d.uid, value: chosen ? "chosen" : "") { keeper.pick(d, input: input) }
+    }
+
+    var content: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("SETTINGS").font(.system(size: 22, weight: .black, design: .rounded))
+                Spacer()
+                Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(Ink.grey)
+                    .frame(width: 24, height: 24).word("Close the settings", id: "settings-close") { talk.toggleSettings() }
+            }
+            HStack(alignment: .top, spacing: 14) {
+                group("MICROPHONE", keeper.inputs, keeper.input, input: true)
+                group("SPEAKER", keeper.outputs, keeper.output, input: false)
+            }
+            Text("These are the Mac's own input and output, so the spoken answers and other apps use them too. What you choose stays while Talk Mode runs: plugging something in does not change it.")
+                .font(.system(size: 12)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
+            Hairline()
+            EngineSection(talk: talk)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 14)
+        .frame(maxWidth: 860, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    var body: some View {
+        Group {
+            if App.shot != nil { content.frame(maxHeight: .infinity, alignment: .top) }      // a scroll view draws nothing off screen
+            else { ScrollView { content } }
+        }
         .background(Ink.ground)
+    }
+}
+
+/// the bottom: which microphone and speaker are in use (read only; they are chosen under the gear)
+struct StatusLine: View {
+    @ObservedObject var keeper = Keeper.shared
+    @ObservedObject var live = SystemAudioLive.shared
+
+    func part(_ title: String, _ name: String, _ warn: String, id: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim).fixedSize()
+            Text(name).font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(id)
+            if title == "MIC" { MicLevel() }
+            if !warn.isEmpty { Text(warn).font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(id + "-warning") }
+        }
+    }
+
+    var body: some View {
+        let shot = App.shot != nil
+        let mic = shot ? keeper.input.name : live.input?.name ?? "none"
+        let spk = shot ? keeper.output.name : live.output?.name ?? "none"
+        let micWarn = shot ? "" : [live.inputWarning, keeper.inputNote].filter { !$0.isEmpty }.joined(separator: " · ")
+        let spkWarn = shot ? "" : [live.outputWarning, keeper.outputNote].filter { !$0.isEmpty }.joined(separator: " · ")
+        Flow(spacing: 26) {
+            part("MIC", mic, micWarn, id: "system-input")
+            part("SPEAKER", spk, spkWarn, id: "system-output")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -351,11 +451,15 @@ struct Root: View {
     @ObservedObject var talk = Talk.shared
 
     var body: some View {
-        // v12: the whole window scrolls when the screen is too small for it (the bottom, the switches, is then one scroll away);
-        // on every normal size the content fills the window exactly and nothing scrolls
+        // v12: the whole window scrolls when the screen is too small for it; on every normal size nothing scrolls
         GeometryReader { win in
-            ScrollView(.vertical, showsIndicators: false) {
-                content.frame(minHeight: win.size.height)
+            if talk.settingsOpen {                         // the settings take the whole window under the title row
+                VStack(spacing: 0) { TopRow(); Hairline(); SettingsPanel(talk: talk) }
+                    .frame(width: win.size.width, height: win.size.height, alignment: .top)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    content.frame(minHeight: win.size.height)
+                }
             }
         }
         .background(Ink.ground)
@@ -364,14 +468,12 @@ struct Root: View {
 
     var content: some View {
         VStack(spacing: 0) {
-            TopRow(); Hairline()
-            // v20 (Marko, 24.11.2026: "In the main user interface in front, I want to see microphone and speak[er]"): the Mac's
-            // default input with its live level and the default output; a click opens the picker, which sets them for the whole Mac
-            SystemAudioLines(size: 15).padding(.horizontal, 18).padding(.vertical, 8)
+            TopRow()
+            SessionPicker(talk: talk)
             Hairline()
             GeometryReader { g in
                 let big = max(20, min(g.size.width / 7.5, g.size.height / 3.4, 170))
-                VStack(spacing: big * 0.22) {
+                VStack(spacing: big * 0.2) {
                     Spacer(minLength: 0)
                     Text(talk.state.word)
                         .font(.system(size: big, weight: .black, design: .rounded))
@@ -389,36 +491,23 @@ struct Root: View {
                 }
                 .padding(.horizontal, g.size.width < 500 ? 10 : 28)
                 .frame(width: g.size.width, height: g.size.height)
-                .opacity(talk.enginesOpen ? 0 : 1)
-                .overlay { if talk.enginesOpen { EnginePanel(talk: talk, size: max(17, big * 0.17)).frame(width: g.size.width, height: g.size.height) } }
             }
-            .frame(minHeight: 150, maxHeight: .infinity)
+            .frame(minHeight: 190, maxHeight: .infinity)
+            VStack(spacing: 8) {
+                OnOff(title: "AUTO SEND", caption: "on: typed and sent  ·  off: typed only, you press Return",
+                      id: "auto-send", isOn: Binding(get: { talk.shownAutoSend }, set: { talk.autoSend = $0 }))
+                ForEach([talk.note, talk.engineWarning].filter { !$0.isEmpty }, id: \.self) { n in
+                    Text(n).font(.system(size: 13)).foregroundStyle(Ink.amber)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("note")
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
             Hairline()
-            steps.padding(.horizontal, 18).padding(.vertical, 12)
+            StatusLine()
         }
         .background(Ink.ground)
         .foregroundStyle(Ink.text)
-    }
-
-    /// ① the session, ② the one switch (v22)
-    var steps: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Flow(spacing: 30) {
-                HStack(spacing: 8) {
-                    StepNumber(n: 1)
-                    Cell(label: "TALK TO") { SessionPicker(talk: talk) }
-                }
-                HStack(spacing: 8) {
-                    StepNumber(n: 2)
-                    OnOff(title: "AUTO SEND", caption: "on: typed and sent  ·  off: typed only, you press Return",
-                          id: "auto-send", isOn: Binding(get: { talk.shownAutoSend }, set: { talk.autoSend = $0 }))
-                }
-            }
-            if !talk.note.isEmpty {
-                Text(talk.note).font(.system(size: 13)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("note")
-            }
-        }
     }
 }
 
@@ -467,16 +556,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         Talk.shared.start()
         // v6: Space records and sends, only while this window is in front (a local monitor never sees other apps' keys)
         spaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if Talk.shared.enginesOpen, NSApp.isActive, self?.window?.isKeyWindow == true,
-               e.modifierFlags.intersection([.command, .control, .option]).isEmpty {
-                switch e.keyCode {
-                case 126: Talk.shared.moveEngineCursor(-1); return nil      // ↑
-                case 125: Talk.shared.moveEngineCursor(1); return nil       // ↓
-                case 36, 76: Talk.shared.pickAtCursor(); return nil          // Return
-                case 53: Talk.shared.closeEngines(); return nil              // Esc
-                default: break
-                }
-            }
+            if Talk.shared.settingsOpen, e.keyCode == 53, self?.window?.isKeyWindow == true { Talk.shared.toggleSettings(); return nil }   // Esc
             guard e.keyCode == 49, !e.isARepeat,
                   e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
                   NSApp.isActive, let w = self?.window, w.isKeyWindow, !(w.firstResponder is NSTextView) else { return e }
@@ -608,10 +688,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         rec.target = self; m.addItem(rec)
         let cancel = NSMenuItem(title: "Cancel (Esc)", action: t.cancellable ? #selector(menuCancel) : nil, keyEquivalent: "")
         cancel.target = self; m.addItem(cancel)
-        let eng = NSMenuItem(title: "Engines… (Voice to Text)", action: #selector(menuEngines), keyEquivalent: ""); eng.target = self; m.addItem(eng)
+        let eng = NSMenuItem(title: "Settings…", action: #selector(menuEngines), keyEquivalent: ""); eng.target = self; m.addItem(eng)
         let again = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: ""); again.target = self; m.addItem(again)
         m.addItem(.separator())
-        let ses = NSMenuItem(title: "Talk To", action: nil, keyEquivalent: ""), sm = NSMenu()
+        let ses = NSMenuItem(title: "Talk To", action: nil, keyEquivalent: "")
+        ses.submenu = sessionsMenu(); m.addItem(ses)
+        m.addItem(withTitle: "Language: " + (t.lang == "auto" ? "Auto" : t.lang.uppercased()) + " (set in Voice to Text)", action: nil, keyEquivalent: "")
+        m.addItem(.separator())
+        let show = NSMenuItem(title: "Show Window", action: #selector(menuShow), keyEquivalent: ""); show.target = self; m.addItem(show)
+        m.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        t.refreshSessions()
+    }
+
+    @objc func menuSpace() { Talk.shared.spacePressed() }
+    @objc func menuCancel() { Talk.shared.cancelAll("menu") }
+    @objc func menuEngines() { showWindow(); if !Talk.shared.settingsOpen { Talk.shared.toggleSettings() } }
+    /// every session by device (a menu at the mouse): the picker under the title, and "Talk To" in the menu bar
+    func sessionsMenu() -> NSMenu {
+        let t = Talk.shared, sm = NSMenu()
         for f in t.folders {
             let fi = NSMenuItem(title: f.name + "  ·  " + (f.online ? "\(f.sessions.count)" : "offline"), action: nil, keyEquivalent: ""), fm = NSMenu()
             if !f.note.isEmpty { fm.addItem(withTitle: f.note, action: nil, keyEquivalent: "") }
@@ -622,23 +716,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             }
             fi.submenu = fm; sm.addItem(fi)
         }
-        ses.submenu = sm; m.addItem(ses)
-        // v20: the kit's pickers: they set the Mac's default input and output (Talk Mode follows the default input)
-        let live = SystemAudioLive.shared
-        let mic = NSMenuItem(title: "Microphone · " + (live.input?.name ?? "none"), action: nil, keyEquivalent: "")
-        mic.submenu = SystemAudio.menu(input: true); m.addItem(mic)
-        let spk = NSMenuItem(title: "Speaker · " + (live.output?.name ?? "none"), action: nil, keyEquivalent: "")
-        spk.submenu = SystemAudio.menu(input: false); m.addItem(spk)
-        m.addItem(withTitle: "Language: " + (t.lang == "auto" ? "Auto" : t.lang.uppercased()) + " (set in Voice to Text)", action: nil, keyEquivalent: "")
-        m.addItem(.separator())
-        let show = NSMenuItem(title: "Show Window", action: #selector(menuShow), keyEquivalent: ""); show.target = self; m.addItem(show)
-        m.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        t.refreshSessions()
+        sm.addItem(.separator())
+        let again = NSMenuItem(title: t.scanning ? "Looking for sessions…" : "Look for sessions again", action: #selector(menuScan), keyEquivalent: "")
+        again.target = self; sm.addItem(again)
+        return sm
     }
-
-    @objc func menuSpace() { Talk.shared.spacePressed() }
-    @objc func menuCancel() { Talk.shared.cancelAll("menu") }
-    @objc func menuEngines() { showWindow(); Talk.shared.openEngines() }
+    func popSessions() { sessionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
+    @objc func menuScan() { Talk.shared.refreshSessions() }
     @objc func menuRepeat() { Talk.shared.repeatLast() }
     @objc func menuShow() { showWindow() }
     @objc func menuSession(_ i: NSMenuItem) {
@@ -684,6 +768,14 @@ enum Main {
             let ok = EscapeKey.shared.armed, st = EscapeKey.shared.lastStatus
             EscapeKey.shared.set(false)
             print("escape key: register \(ok ? "ok" : "FAILED") (status \(st)), released \(!EscapeKey.shared.armed)"); exit(ok ? 0 : 1)
+        }
+        if args.contains("--devices") {      // v23: the stored choice and what the Mac uses now (reads only, switches nothing)
+            for input in [true, false] {
+                let word = input ? "Input" : "Output"
+                let d = UserDefaults.standard
+                print("\(word): Mac uses \(SystemAudio.current(input: input)?.name ?? "none"); chosen \(d.string(forKey: "chosen\(word)Name") ?? "not yet")")
+            }
+            exit(0)
         }
         if args.contains("--list-mics") {
             // v20: Talk Mode listens to the Mac's default input (*); a virtual one or a camera is refused (the reason is printed)

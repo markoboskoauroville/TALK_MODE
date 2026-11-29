@@ -161,21 +161,38 @@ enum Phrase {
 /// The ears are Marko's own: Voice to Text (Mantra)'s engine for the language, through its route (Frankfurt, key ring),
 /// asked on its local API (127.0.0.1:8865, POST /hear, v23+). Marko, 15.11.2026: "It needs to use my engine basically,
 /// voice to text, the same one I'm using for transcription". When the app does not answer: its own binary (`--hear`, the
-/// engine read from its settings); only when Voice to Text is not on this Mac at all: MANTRA_VOICE /hear, and the HEARD
-/// line says so.
+/// engine read from its settings); only when Voice to Text is not on this Mac at all: MANTRA_VOICE /hear, and the window
+/// and the settings say so (never a silent substitution).
 enum Hearing {
     static let api = "http://127.0.0.1:8865"
-    static let vttBinary = "/Applications/Voice to Text (Mantra).app/Contents/MacOS/Voice to Text (Mantra)"
+    /// Voice to Text's own program: the app is now "Vox to Txt (Mantra)" (its old name still tried)
+    static var vttBinary: String {
+        let names = ["Vox to Txt (Mantra)", "Voice to Text (Mantra)"]
+        let all = names.map { "/Applications/\($0).app/Contents/MacOS/\($0)" }
+        return all.first { FileManager.default.isExecutableFile(atPath: $0) } ?? all[0]
+    }
 
-    /// (text, error, how: "Deepgram EN · Frankfurt · 1.1 s")
-    static func hear(_ samples: [Float], lang: String, job: Job? = nil) -> (text: String?, error: String?, via: String) {
-        let wav = WAV.data(samples)
-        if let r = viaAPI(wav, lang: lang, job: job) { return r }
-        if job?.cancelled == true { return (nil, nil, "cancelled") }
-        if let r = viaBinary(wav, lang: lang, job: job) { return r }
-        if job?.cancelled == true { return (nil, nil, "cancelled") }
+    typealias Heard = (text: String?, error: String?, take: LastTake)
+
+    static var prefs: UserDefaults? { UserDefaults(suiteName: "com.mantra.voicetotext") }
+    /// the engine Voice to Text has for a language (its own slot: en, hr or auto)
+    static func chosenID(_ lang: String) -> String {
+        prefs?.string(forKey: "engine_" + lang) ?? prefs?.string(forKey: "engine_hr") ?? "assemblyai"
+    }
+
+    /// the take written down, and who really did it. `chosen` = the short name of the engine chosen for the language.
+    static func hear(_ samples: [Float], lang: String, chosen: String, job: Job? = nil) -> Heard {
+        let wav = WAV.data(samples), id = chosenID(lang)
+        func stamp(_ r: Heard) -> Heard {
+            var t = r.take; t.chosenID = id; t.chosen = chosen; t.error = r.error ?? ""; t.time = Date()
+            return (r.text, r.error, t)
+        }
+        if let r = viaAPI(wav, lang: lang, job: job) { return stamp(r) }
+        if job?.cancelled == true { return (nil, nil, LastTake(road: .vox)) }
+        if let r = viaBinary(wav, lang: lang, job: job) { return stamp(r) }
+        if job?.cancelled == true { return (nil, nil, LastTake(road: .vox)) }
         let v = Voice.hear(samples, lang: lang, job: job)
-        return (v.text, v.error, "MANTRA_VOICE Whisper (Voice to Text did not answer)")
+        return stamp((v.text, v.error, LastTake(road: .voice, used: "MANTRA_VOICE Whisper")))
     }
 
     /// v11 (Marko, 15.11.2026: "language is in my transcription blob. I can adjust everything and this is what is the
@@ -185,27 +202,28 @@ enum Hearing {
         return l
     }
 
-    static func viaAPI(_ wav: Data, lang: String, job: Job? = nil) -> (String?, String?, String)? {
+    static func viaAPI(_ wav: Data, lang: String, job: Job? = nil) -> Heard? {
         guard let url = URL(string: api + "/hear?lang=\(lang)") else { return nil }
         var r = URLRequest(url: url, timeoutInterval: 90)
         r.httpMethod = "POST"; r.httpBody = wav; r.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         let (d, code) = Wire.send(r, timeout: 95, job: job)
         let j = d.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         guard code == 200, let j, j["text"] != nil else { return nil }      // 404: Voice to Text before v23
-        let via = label(j["engine"] as? String, j["route"] as? String, j["secs"] as? Double)
+        // "engine" is the one that ran, with its tag: "Deepgram EN · 1.0 s · ★★★★☆"
+        let take = LastTake(road: .vox, used: EngineText.split(j["engine"] as? String ?? "").name,
+                            usedID: j["engine_id"] as? String ?? "", route: j["route"] as? String ?? "", secs: j["secs"] as? Double)
         // v13: the engine's own doubt (Whisper no_speech_prob / confidence, when Voice to Text passes them on) = nothing said
-        if let ns = (j["no_speech_prob"] as? Double) ?? (j["no_speech"] as? Double), ns > 0.6 { return ("", nil, via) }
-        if let cf = j["confidence"] as? Double, cf > 0, cf < 0.35 { return ("", nil, via) }
-        if (j["ok"] as? Bool) == true { return ((j["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), nil, via) }
+        if let ns = (j["no_speech_prob"] as? Double) ?? (j["no_speech"] as? Double), ns > 0.6 { return ("", nil, take) }
+        if let cf = j["confidence"] as? Double, cf > 0, cf < 0.35 { return ("", nil, take) }
+        if (j["ok"] as? Bool) == true { return ((j["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), nil, take) }
         let err = j["error"] as? String ?? "no text"
-        if err.hasPrefix("nothing said") { return ("", nil, via) }
-        return (nil, err, via)
+        if err.hasPrefix("nothing said") { return ("", nil, take) }
+        return (nil, err, take)
     }
 
-    static func viaBinary(_ wav: Data, lang: String, job: Job? = nil) -> (String?, String?, String)? {
+    static func viaBinary(_ wav: Data, lang: String, job: Job? = nil) -> Heard? {
         guard FileManager.default.isExecutableFile(atPath: vttBinary) else { return nil }
-        let prefs = UserDefaults(suiteName: "com.mantra.voicetotext")
-        let engine = prefs?.string(forKey: "engine_" + (lang == "auto" ? "hr" : lang)) ?? "assemblyai"
+        let engine = chosenID(lang)
         let f = FileManager.default.temporaryDirectory.appendingPathComponent("talkmode-\(UUID().uuidString).wav")
         guard (try? wav.write(to: f)) != nil else { return nil }
         defer { try? FileManager.default.removeItem(at: f) }
@@ -221,53 +239,21 @@ enum Hearing {
             }
         }
         if text == nil && err == nil { return nil }
-        let via = label(head, route == "-" ? "" : route, nil) + " (Voice to Text not running)"
-        if let e = err, e.hasPrefix("nothing said") { return ("", nil, via) }
-        return (text, err, via)
-    }
-
-    /// "Deepgram EN · 1.0 s · ★★★★☆ · now 1.3 s · Frankfurt …": the engine's own name carries its median time and stars (Voice to
-    /// Text v24+), "now" is this take
-    static func label(_ engine: String?, _ route: String?, _ secs: Double?) -> String {
-        [engine ?? "", secs.map { String(format: "now %.1f s", $0) } ?? "", route ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    /// v5: ["en": "Deepgram · 1.0 s · ★★★★☆", "hr": "..."] for the engine picked for each language in Voice to Text, from GET /engines
-    static func engineLabels() -> [String: String] {
-        guard let url = URL(string: api + "/engines") else { return [:] }
-        var r = URLRequest(url: url, timeoutInterval: 4)
-        r.httpMethod = "GET"
-        let sem = DispatchSemaphore(value: 0)
-        var j: [String: Any]?
-        URLSession.shared.dataTask(with: r) { d, _, _ in
-            if let d { j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 5)
-        guard let list = j?["engines"] as? [[String: Any]] else { return [:] }
-        let prefs = UserDefaults(suiteName: "com.mantra.voicetotext")
-        var out: [String: String] = [:]
-        for (code, key) in [("en", "label"), ("hr", "label_hr")] {
-            let id = prefs?.string(forKey: "engine_" + code) ?? "assemblyai"
-            if let e = list.first(where: { $0["id"] as? String == id }), let t = e[key] as? String { out[code] = t }
-        }
-        return out
+        // usedID stays empty: the program names the engine that ran ("Deepgram EN")
+        let take = LastTake(road: .voxBinary, used: head, route: route == "-" ? "" : route)
+        if let e = err, e.hasPrefix("nothing said") { return ("", nil, take) }
+        return (text, err, take)
     }
 }
 
-/// v8: one engine of Voice to Text, as the ENGINES panel shows it (Marko, 15.11.2026: "luxurious changing of engines ...
-/// remote control for our VOX application ... the stars ratings, timing and everything, and the credits")
-struct EngineRow: Identifiable, Hashable {
+/// one engine of Voice to Text, as its engine card shows it
+struct VoxEngine: Identifiable, Equatable {
+    struct Card: Equatable { var name = "", tag = "" }
     let id: String
-    let label: String          // "Deepgram · 0.9 s · ★★★★☆" for the language
-    let short: String          // the name alone
-    let stars: Int             // 0...5
-    let quality: Int?          // percent
-    let secs: Double?          // median time of a take
-    let available: Bool
-    let selected: Bool         // the engine of this language now
-    let credit: String         // what is known of its credit, in words
-    let route: String          // "Frankfurt" or "this Mac"
+    let en: Card, hr: Card
+    let sub: String            // "free · 480 min/day · 8 keys"
+    let usable: Bool
+    let chosenEN: Bool, chosenHR: Bool
 }
 
 extension Hearing {
@@ -276,78 +262,32 @@ extension Hearing {
         var r = URLRequest(url: url, timeoutInterval: 5)
         r.httpMethod = method
         if let body { r.httpBody = try? JSONSerialization.data(withJSONObject: body); r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        let sem = DispatchSemaphore(value: 0)
-        var j: [String: Any]?
-        URLSession.shared.dataTask(with: r) { d, _, _ in
-            if let d { j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 6)
-        return j
+        let (d, _) = Wire.send(r, timeout: 6, job: nil)
+        return d.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
     }
 
-    static func hours(_ s: Int) -> String {
-        if s >= 3600 { let h = Double(s) / 3600; return h >= 10 ? "\(Int(h.rounded())) h" : String(format: "%.1f h", h) }
-        return "\(max(0, s / 60)) min"
-    }
-
-    static func creditText(_ c: [String: Any], local: Bool, paid: Bool) -> String {
-        if local { return "this Mac · free" }
-        var parts: [String] = []
-        let reset = c["reset"] as? String ?? ""
-        if paid { parts.append(String(format: "paid · $%.2f an hour", c["price_per_hour"] as? Double ?? 0)) }
-        else if let left = c["left_seconds"] as? Int, let free = c["free_seconds"] as? Int {
-            switch reset {
-            case "oneOff": parts.append("trial credit · \(hours(left)) left of \(hours(free))")
-            case "daily": parts.append("free \(hours(free)) a day · \(hours(left)) left today")
-            case "monthly": parts.append("free \(hours(free)) a month · \(hours(left)) left")
-            case "hourly": parts.append("free \(hours(free)) an hour · \(hours(left)) left")
-            default: parts.append("free · \(hours(left)) left")
-            }
-        }
-        if let k = c["keys"] as? Int { parts.append(k == 1 ? "1 key" : "\(k) keys") }
-        return parts.joined(separator: " · ")
-    }
-
-    /// every engine for the language, from Voice to Text v26+ (older: without credit)
-    static func engines(lang: String) -> [EngineRow]? {
+    /// every engine, in Voice to Text's BEST FIRST order (GET /engines); nil = it does not answer
+    static func engines() -> [VoxEngine]? {
         guard let list = json("/engines")?["engines"] as? [[String: Any]] else { return nil }
-        let chosen = UserDefaults(suiteName: "com.mantra.voicetotext")?.string(forKey: "engine_" + lang)
-        return list.compactMap { e in
+        return list.compactMap { e -> VoxEngine? in
             guard let id = e["id"] as? String else { return nil }
-            let st = e["stats_" + lang] as? [String: Any] ?? [:]
-            let label = (lang == "hr" ? e["label_hr"] : e["label"]) as? String ?? id
-            let starText = st["stars"] as? String ?? ""
-            let local = e["local"] as? Bool ?? false, paid = e["paid"] as? Bool ?? false
+            func card(_ key: String) -> VoxEngine.Card { let p = EngineText.split(e[key] as? String ?? id); return .init(name: p.name, tag: p.tag) }
             let c = e["credit"] as? [String: Any] ?? [:]
-            let sel = (e["selected_" + lang] as? Bool) ?? (chosen == id)
-            return EngineRow(id: id, label: label, short: label.components(separatedBy: " · ").first ?? label,
-                             stars: starText.filter { $0 == "★" }.count, quality: st["quality_pct"] as? Int,
-                             secs: (st["median_secs"] as? Double) ?? (st["median_secs"] as? Int).map(Double.init),
-                             available: e["available"] as? Bool ?? true, selected: sel,
-                             credit: creditText(c, local: local, paid: paid),
-                             route: local ? "this Mac" : ((c["frankfurt"] as? Bool) == true ? "Frankfurt" : "direct"))
-        }
+            let usable = e["available"] as? Bool ?? true
+            let sub = EngineText.sub(local: e["local"] as? Bool ?? false, paid: e["paid"] as? Bool ?? false,
+                                     price: (c["price_per_hour"] as? NSNumber)?.doubleValue ?? 0,
+                                     freeSeconds: (c["free_seconds"] as? NSNumber)?.doubleValue ?? 0,
+                                     reset: c["reset"] as? String ?? "", keys: (c["keys"] as? NSNumber)?.intValue, id: id, available: usable)
+            return VoxEngine(id: id, en: card("label"), hr: card("label_hr"), sub: sub, usable: usable,
+                             chosenEN: e["selected_en"] as? Bool ?? (chosenID("en") == id),
+                             chosenHR: e["selected_hr"] as? Bool ?? (chosenID("hr") == id))
+        }.sorted { EngineText.rank($0.id) < EngineText.rank($1.id) }
     }
 
     /// makes it the engine of that language in Voice to Text (POST /engines/select, v26+)
     static func select(_ id: String, lang: String) -> (Bool, String) {
-        guard let j = json("/engines/select", method: "POST", body: ["id": id, "lang": lang]) else { return (false, "Voice to Text does not answer") }
+        guard let j = json("/engines/select", method: "POST", body: ["id": id, "lang": lang]) else { return (false, "Vox to Txt does not answer") }
         if (j["ok"] as? Bool) == true { return (true, j["label"] as? String ?? id) }
-        return (false, j["error"] as? String ?? "Voice to Text v26 or newer is needed")
-    }
-
-    /// BEST: stars first, then the faster; STARS: quality; TIME: the fastest first (no data last)
-    static func sorted(_ rows: [EngineRow], by: String) -> [EngineRow] {
-        func t(_ r: EngineRow) -> Double { r.secs ?? 999 }
-        func q(_ r: EngineRow) -> Int { r.quality ?? -1 }
-        let a = rows.filter(\.available), b = rows.filter { !$0.available }
-        let s: [EngineRow]
-        switch by {
-        case "stars": s = a.sorted { q($0) != q($1) ? q($0) > q($1) : t($0) < t($1) }
-        case "time": s = a.sorted { t($0) != t($1) ? t($0) < t($1) : q($0) > q($1) }
-        default: s = a.sorted { $0.stars != $1.stars ? $0.stars > $1.stars : t($0) != t($1) ? t($0) < t($1) : q($0) > q($1) }
-        }
-        return s + b
+        return (false, j["error"] as? String ?? "Vox to Txt v26 or newer is needed")
     }
 }

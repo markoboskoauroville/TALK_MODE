@@ -1,4 +1,4 @@
-// The cancel and typing logic alone (app/Cancel.swift, app/Typing.swift), run by the workflow before the build.
+// The logic alone (app/Cancel.swift, Typing.swift, DeviceChoice.swift, EngineTruth.swift), run by the workflow before the build.
 import Foundation
 
 @main
@@ -10,6 +10,76 @@ enum CancelTests {
         try! Data([1, 2, 3]).write(to: u); return u
     }
     static func exists(_ u: URL) -> Bool { FileManager.default.fileExists(atPath: u.path) }
+
+    // ------------------------------------------------------------ the microphone and speaker stay as chosen
+    static func devices() {
+        let builtin = AudioDev(uid: "BuiltInMicrophoneDevice", name: "MacBook Pro Microphone", real: true)
+        let rode = AudioDev(uid: "rode", name: "RODE", real: true)
+        let new = AudioDev(uid: "new", name: "New Mic", real: true)
+        let loop = AudioDev(uid: "loop", name: "BlackHole", real: false)
+        let all = [loop, builtin, rode]
+        var t = Date(timeIntervalSince1970: 1000)
+        func look(_ c: inout DeviceChoice, _ list: [AudioDev], _ cur: String, _ plugged: Bool, other: String? = nil) -> String? {
+            t = t.addingTimeInterval(30)
+            return c.look(list: list, current: cur, plugged: plugged, otherPick: other, now: t)
+        }
+        var c = DeviceChoice()
+        c.launched(list: all, current: "rode")
+        check(look(&c, all, "rode", true) == nil && c.uid == "rode", "first run: the real device in use, nothing switched")
+        var v = DeviceChoice()
+        v.launched(list: all, current: "loop")
+        check(look(&v, all, "loop", true) == nil && v.uid == "BuiltInMicrophoneDevice", "first run on a loop: never the loop, nothing switched")
+        check(look(&c, all + [new], "new", true) == "rode", "a new microphone plugged in: back to the choice")
+        check(look(&c, all + [new], "rode", false) == nil, "and then quiet")
+        check(look(&c, [loop, builtin, new], "new", true) == "BuiltInMicrophoneDevice", "the choice unplugged: the built-in stands in")
+        check(c.note(list: [loop, builtin, new], current: "BuiltInMicrophoneDevice").contains("unplugged"), "and it says so")
+        let other = AudioDev(uid: "other", name: "Other", real: true)
+        check(look(&c, [loop, builtin, new, other], "other", true) == "BuiltInMicrophoneDevice", "another plug while away: the stand-in stays")
+        check(look(&c, all, "BuiltInMicrophoneDevice", true) == "rode", "the choice is back: returned to")
+        check(c.note(list: all, current: "rode") == "", "nothing to say on the choice")
+        check(look(&c, all, "BuiltInMicrophoneDevice", false) == nil && c.uid == "rode", "a change without a plug is left alone, not adopted")
+        check(c.note(list: all, current: "BuiltInMicrophoneDevice").contains("changed outside"), "and shown")
+        check(look(&c, all + [new], "new", true) == "BuiltInMicrophoneDevice", "a plug after it: what was in use is put back")
+        check(look(&c, all, "loop", false) == nil, "a recording switches to a loop: left alone")
+        check(look(&c, all + [new], "new", true) == "loop", "a plug during it: the loop stays")
+        check(look(&c, all, "rode", false) == nil, "the recording gives the choice back")
+        check(look(&c, all, "BuiltInMicrophoneDevice", false, other: "BuiltInMicrophoneDevice") == nil && c.uid == "BuiltInMicrophoneDevice", "a pick in another Mantra app is taken over")
+        c.pick(rode)
+        check(c.uid == "rode" && c.name == "RODE", "a pick in the settings")
+        check(look(&c, all + [new], "new", true) == "rode", "and it stays")
+        var l = DeviceChoice(uid: "rode", name: "RODE")
+        l.launched(list: all, current: "BuiltInMicrophoneDevice")
+        check(look(&l, all, "BuiltInMicrophoneDevice", true) == "rode", "at the start the choice is put back")
+        var r = DeviceChoice(uid: "rode", name: "RODE")
+        r.launched(list: all, current: "loop")
+        check(look(&r, all, "loop", true) == nil, "at the start a loop in use stays")
+        var f = DeviceChoice(); f.pick(rode)
+        var n = 0, when = Date(timeIntervalSince1970: 5000)
+        for _ in 0..<10 { when = when.addingTimeInterval(1); if f.look(list: all + [new], current: "new", plugged: true, now: when) != nil { n += 1 } }
+        check(n == 4, "no tug of war with another program: four times, then it yields")
+    }
+
+    // ------------------------------------------------------------ the truth about the engine
+    static func engines() {
+        let ok = LastTake(road: .vox, used: "Deepgram EN", usedID: "deepgram", chosen: "Deepgram", chosenID: "deepgram", route: "Frankfurt", secs: 1.1)
+        check(!ok.substituted && ok.warning == "", "the chosen engine: no warning")
+        check(ok.line == "Deepgram EN · Frankfurt · 1.1 s", "the line")
+        var s = ok; s.used = "AssemblyAI EN"; s.usedID = "assemblyai"
+        check(s.substituted && s.warning.contains("Deepgram"), "another engine is said")
+        let g = LastTake(road: .vox, used: "Groq turbo EN", usedID: "", chosen: "Groq", chosenID: "groq_v3")
+        check(g.substituted, "Groq turbo is not Groq")
+        let w = LastTake(road: .voice, used: "MANTRA_VOICE Whisper", chosen: "Deepgram")
+        check(w.substituted && w.warning.contains("Vox to Txt could not be used"), "the fallback road is said")
+        let b = LastTake(road: .voxBinary, used: "Deepgram EN", chosen: "Deepgram", chosenID: "deepgram")
+        check(!b.substituted && b.line.contains("its own program"), "its own program is said")
+        var e = ok; e.error = "no key"
+        check(e.warning.contains("failed: no key"), "a failure is said")
+        check(EngineText.split("Groq · 0.8 s · ★★★★★") == (name: "Groq", tag: "0.8 s · ★★★★★"), "the card name and tag")
+        check(EngineText.sub(local: false, paid: false, price: 0.1, freeSeconds: 28800, reset: "daily", keys: 4, id: "groq_v3", available: true) == "free · 480 min/day · 4 keys", "the card's second line")
+        check(EngineText.sub(local: true, paid: false, price: 0, freeSeconds: 0, reset: "none", keys: nil, id: "whisper", available: true) == "free · offline, no limit · on this Mac", "a local engine")
+        check(EngineText.sub(local: false, paid: true, price: 0.22, freeSeconds: 0, reset: "none", keys: 1, id: "elevenlabs", available: true) == "paid · $0.22/h, only when picked · 1 key", "a paid engine")
+        check(EngineText.rank("groq_v3") < EngineText.rank("deepgram"), "best first")
+    }
 
     static func main() {
         // what arms Escape
@@ -51,6 +121,9 @@ enum CancelTests {
         check(Typing.stopWord(submit: true) == "STOP AND SEND", "button, on")
         check(Typing.stopWord(submit: false) == "STOP AND TYPE", "button, off")
 
+        devices()
+        engines()
+
         // an in-flight request stops at once (an address that never answers)
         let c = Job()
         var r = URLRequest(url: URL(string: "http://10.255.255.1:9/hear")!, timeoutInterval: 30)
@@ -63,6 +136,6 @@ enum CancelTests {
         check(Wire.send(r, timeout: 30, job: c).0 == nil, "a cancelled job asks nothing more")
 
         print("cancel tests: \(passed) passed, \(failed) failed")
-        exit(failed == 0 && passed >= 26 ? 0 : 1)
+        exit(failed == 0 && passed >= 55 ? 0 : 1)
     }
 }

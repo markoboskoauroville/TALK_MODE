@@ -26,7 +26,7 @@ enum TalkState: Equatable {
         case .manual: return "your voice is being recorded"
         case .sending: return "turning your voice into text"
         case .noMic(let why): return why.isEmpty ? "no microphone to record with" : why
-        case .noTarget: return "choose a session in step 1"
+        case .noTarget: return "choose a session under the title"
         }
     }
 
@@ -37,7 +37,7 @@ enum TalkState: Equatable {
         case .manual: return "You are recording with Talk Mode; press Space to finish, Escape to cancel."
         case .sending: return "I am turning your recording into text for the session."
         case .noMic(let why): return "I have no microphone to record with" + (why.isEmpty ? "." : ": " + why + ".")
-        case .noTarget: return "No Claude Code session is chosen; pick one in step 1."
+        case .noTarget: return "No Claude Code session is chosen; pick one under the title."
         }
     }
 }
@@ -57,10 +57,13 @@ final class Talk: ObservableObject {
         }
     }
     @Published private(set) var note = ""
+    /// never a silent substitution: said in the window until a take is written by the chosen engine again
+    @Published private(set) var engineWarning = ""
     @Published private(set) var levelDB: Float = -90
     @Published private(set) var folders: [DeviceFolder] = []
     @Published private(set) var target: Target?
-    @Published private(set) var heardVia = ""
+    /// v23: who really wrote the last take down (kept over a restart)
+    @Published private(set) var lastEngine: LastTake? = UserDefaults.standard.data(forKey: "lastEngine").flatMap { try? JSONDecoder().decode(LastTake.self, from: $0) }
     @Published private(set) var scanning = false
     /// v20: the Mac's default input (kit system-audio): Talk Mode follows it, the MICROPHONE line in the window sets it
     @Published private(set) var device: SystemAudio.Device?
@@ -71,20 +74,58 @@ final class Talk: ObservableObject {
         didSet { UserDefaults.standard.set(autoSend, forKey: "autoSend"); saveState() }
     }
 
-    /// v5 (Marko, 15.11.2026: "how good is each engine and how fast is each engine in the engine name everywhere"): the engine of each
-    /// language with its median time and stars, read from Voice to Text's /engines ("Deepgram · 1.0 s · ★★★★☆")
-    @Published private(set) var earsLabel: [String: String] = [:]
-    func refreshEars() {
+    // ------------------------------------------------------------ v23: the settings (gear) and the engine
+    @Published private(set) var settingsOpen = false
+    @Published private(set) var engines: [VoxEngine] = []
+    @Published private(set) var voxUp = true
+    @Published private(set) var engineNote = ""
+    private var settingsTimer: Timer?
+
+    func toggleSettings() {
+        settingsOpen.toggle()
+        engineNote = ""
+        settingsTimer?.invalidate(); settingsTimer = nil
+        guard settingsOpen, App.shot == nil else { return }
+        refreshEngines()
+        let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in self?.refreshEngines() }   // a choice made in Vox shows here
+        RunLoop.main.add(t, forMode: .common); settingsTimer = t
+    }
+
+    /// Voice to Text's language and engines, read from it
+    func refreshEngines() {
         DispatchQueue.global().async {
-            let l = Hearing.engineLabels()
             let lg = Hearing.currentLang()
+            let list = Hearing.engines()
             DispatchQueue.main.async {
-                if !l.isEmpty { self.earsLabel = l }
+                self.voxUp = list != nil
+                if let list { self.engines = list }
                 if let lg, lg != self.lang { self.lang = lg; self.saveState() }
             }
         }
     }
-    func earsText(_ code: String) -> String { earsLabel[code] ?? "Voice to Text not answering" }
+
+    /// the short name of the engine chosen for a language ("" until Voice to Text has answered)
+    func shortName(_ id: String) -> String { engines.first { $0.id == id }?.en.name ?? "" }
+
+    /// the engine the next take goes to
+    var nextEngine: String {
+        let id = Hearing.chosenID(lang)
+        guard let e = engines.first(where: { $0.id == id }) else { return id }
+        let c = lang == "hr" ? e.hr : e.en
+        return lang == "auto" ? c.name : c.name + (c.tag.isEmpty ? "" : " · " + c.tag)
+    }
+
+    /// a click on a card: that language's engine, in Voice to Text itself (shared)
+    func pickEngine(_ id: String, lang l: String) {
+        engineNote = "switching…"
+        DispatchQueue.global().async {
+            let (ok, what) = Hearing.select(id, lang: l)
+            DispatchQueue.main.async {
+                self.engineNote = ok ? "\(l.uppercased()) now: \(what)" : what
+                self.refreshEngines()
+            }
+        }
+    }
 
     /// a take is running (main); manualOn/manualBuf live on the work queue
     @Published private(set) var manual = false { didSet { armEscape() } }
@@ -104,8 +145,7 @@ final class Talk: ObservableObject {
     private var lastLevelPush = Date.distantPast
 
     private init() {
-        refreshEars()
-        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.refreshEars() }
+        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.refreshEngines() }
         RunLoop.main.add(t, forMode: .common)
     }
 
@@ -118,6 +158,8 @@ final class Talk: ObservableObject {
         // v20: a change of the default input or output, made anywhere (this window, Vox, System Settings, a plug): the ears start again
         SystemAudioLive.shared.onChange { [weak self] inputChanged in self?.restartEars(inputChanged ? "the default input changed" : "the default output changed") }
         Gate.shared.startPolling()
+        Keeper.shared.start()                      // v23: the chosen microphone and speaker stay
+        refreshEngines()
         startEars("start")
         refreshSessions()
         let tk = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.update(); self?.armEscape() }
@@ -211,11 +253,15 @@ final class Talk: ObservableObject {
         keepTake(s, job)
         hearQ.async {
             if job.cancelled { return }
-            let r = Hearing.hear(s, lang: language, job: job)
+            var chosen = DispatchQueue.main.sync { self.shortName(Hearing.chosenID(language)) }
+            if chosen.isEmpty { chosen = Hearing.engines()?.first { $0.id == Hearing.chosenID(language) }?.en.name ?? "" }
+            let r = Hearing.hear(s, lang: language, chosen: chosen, job: job)
             DispatchQueue.main.async {
                 guard !job.cancelled else { return }               // cancelled: the late result is ignored
-                self.heardVia = r.via
-                self.handle(r.text, error: r.error, job: job, submit: submit); self.refreshEars()
+                self.lastEngine = r.take
+                if let d = try? JSONEncoder().encode(r.take) { UserDefaults.standard.set(d, forKey: "lastEngine") }
+                self.engineWarning = r.take.substituted ? "transcribed by \(r.take.used): \(r.take.warning)" : ""
+                self.handle(r.text, error: r.error, job: job, submit: submit); self.refreshEngines()
             }
         }
     }
@@ -288,7 +334,7 @@ final class Talk: ObservableObject {
     }
 
     private func send(_ text: String, job: Job, submit: Bool) {
-        guard let t = target else { finish(job); state = .noTarget; note = "Choose the session in ①"; return }
+        guard let t = target else { finish(job); state = .noTarget; note = "Choose the session under the title"; return }
         heard = text
         if !manual { state = .ready }
         sendQ.async {
@@ -318,82 +364,27 @@ final class Talk: ObservableObject {
         if state == .noTarget, target != nil, note.isEmpty { state = .ready; saveState() }
     }
 
-    // ------------------------------------------------------------ v8: the ENGINES panel (remote control of Voice to Text)
-    @Published private(set) var enginesOpen = false
-    @Published private(set) var engines: [EngineRow] = []
-    @Published var engineSort: String = UserDefaults.standard.string(forKey: "engineSort") ?? "best" {
-        didSet { UserDefaults.standard.set(engineSort, forKey: "engineSort"); engines = Hearing.sorted(engines, by: engineSort) }
-    }
-    @Published var engineCursor = 0
-    @Published private(set) var engineNote = ""
-
-    /// the panel's language: Voice to Text's; AUTO uses its Croatian engine, as Voice to Text itself does
-    var panelLang: String { lang == "auto" ? "hr" : lang }
-    func openEngines() { enginesOpen = true; engineNote = "reading Voice to Text…"; loadEngines(moveCursor: true) }
-    func closeEngines() { enginesOpen = false }
-
-    func loadEngines(moveCursor: Bool = false) {
-        let l = panelLang, by = engineSort
-        DispatchQueue.global().async {
-            let rows = Hearing.engines(lang: l).map { Hearing.sorted($0, by: by) }
-            DispatchQueue.main.async {
-                guard let rows else { self.engineNote = "Voice to Text (Mantra) does not answer on 127.0.0.1:8865"; self.engines = []; return }
-                self.engines = rows
-                self.engineNote = ""
-                if moveCursor { self.engineCursor = rows.firstIndex(where: \.selected) ?? 0 }
-            }
-        }
-    }
-
-    func pickEngine(_ id: String) {
-        let l = panelLang
-        engineNote = "switching…"
-        DispatchQueue.global().async {
-            let (ok, what) = Hearing.select(id, lang: l)
-            DispatchQueue.main.async {
-                self.engineNote = ok ? "\(l.uppercased()) now: \(what)" : what
-                self.loadEngines()
-                self.refreshEars()
-            }
-        }
-    }
-
-    func moveEngineCursor(_ d: Int) {
-        guard !engines.isEmpty else { return }
-        engineCursor = max(0, min(engines.count - 1, engineCursor + d))
-    }
-
-    func pickAtCursor() {
-        guard engines.indices.contains(engineCursor) else { return }
-        let r = engines[engineCursor]
-        if r.available { pickEngine(r.id) } else { engineNote = "\(r.short) has no key on this Mac" }
-    }
-
-    /// --preview <state> (ready manual sending engines) [--auto-send on|off]: the window with examples, nothing records,
-    /// nothing is sent (screenshots only; the stored switch is not touched)
+    /// --preview <state> (ready manual sending settings) [--auto-send on|off]: the window with examples, nothing records,
+    /// nothing is sent or switched (screenshots only)
     func preview(_ what: String, autoSend show: Bool?) {
         if let show { previewAutoSend = show }
         state = what == "manual" ? .manual : what == "sending" ? .sending : .ready
         manual = what == "manual"
         cancellable = what == "manual" || what == "sending"
-        if what == "engines" {
-            enginesOpen = true
-            engines = Hearing.sorted([
-                EngineRow(id: "deepgram", label: "", short: "Deepgram", stars: 4, quality: 88, secs: 0.9, available: true, selected: true,
-                          credit: "trial credit · 638 h left of 639 h · 3 keys", route: "Frankfurt"),
-                EngineRow(id: "parakeet", label: "", short: "Parakeet", stars: 3, quality: 69, secs: 0.4, available: true, selected: false,
-                          credit: "this Mac · free", route: "this Mac"),
-                EngineRow(id: "groq_turbo", label: "", short: "Groq turbo", stars: 4, quality: 86, secs: nil, available: true, selected: false,
-                          credit: "free 8.0 h a day · 7.9 h left today · 8 keys", route: "Frankfurt"),
-                EngineRow(id: "soniox", label: "", short: "Soniox", stars: 0, quality: nil, secs: nil, available: false, selected: false,
-                          credit: "paid · $0.10 an hour", route: "Frankfurt")], by: engineSort)
-            engineCursor = 0
+        Keeper.shared.preview()
+        settingsOpen = what == "settings"
+        func e(_ id: String, _ n: String, _ tag: String, _ sub: String, en: Bool = false, hr: Bool = false) -> VoxEngine {
+            VoxEngine(id: id, en: .init(name: n, tag: tag), hr: .init(name: n, tag: "no data yet"), sub: sub, usable: true, chosenEN: en, chosenHR: hr)
         }
-        let mac = [Target(kind: .mac, device: "MacBook Pro", key: "p1", name: "mac2_29-11_(an example)", detail: "claude-code · busy",
+        engines = [e("groq_v3", "Groq", "0.8 s · ★★★★★", "free · 480 min/day · 4 keys", hr: true),
+                   e("whisper", "Whisper", "1.0 s · ★★★★★", "free · offline, no limit · on this Mac"),
+                   e("deepgram", "Deepgram", "1.0 s · ★★★★☆", "free credit · 38,333 min, once · 3 keys", en: true)]
+        lang = "en"
+        lastEngine = LastTake(road: .vox, used: "Deepgram EN", usedID: "deepgram", chosen: "Deepgram", chosenID: "deepgram", route: "Frankfurt", secs: 1.1)
+        let mac = [Target(kind: .mac, device: "MacBook Pro", key: "p1", name: "mac2_29-11_(a long session name, shown whole)", detail: "claude-code · busy",
                           active: Date(), deliverable: true, reason: "")]
         folders = [DeviceFolder(name: "MacBook Pro", online: true, note: "", sessions: mac)]
         target = mac.first
-        heardVia = "Deepgram EN · Frankfurt · 1.1 s"
         levelDB = -30
     }
     /// preview only: the switch drawn in the asked position without writing the setting
@@ -463,7 +454,8 @@ final class Talk: ObservableObject {
     }
 
     func saveState() {
-        let j: [String: Any] = ["auto_send": autoSend, "state": state.word, "plain": state.plain, "target": target?.name ?? "", "target_device": target?.device ?? "", "target_id": target?.id ?? "", "heard_via": heardVia,
+        let j: [String: Any] = ["auto_send": autoSend, "state": state.word, "plain": state.plain, "target": target?.name ?? "", "target_device": target?.device ?? "", "target_id": target?.id ?? "", "heard_via": lastEngine?.line ?? "", "engine_next": nextEngine, "engine_substituted": lastEngine?.substituted ?? false,
+                                "mic_chosen": Keeper.shared.input.name, "speaker_chosen": Keeper.shared.output.name,
                                 "mic": device?.name ?? "", "speaker": SystemAudioLive.shared.output?.name ?? "", "mic_problem": Devices.unusable(device),
                                 "samples_in": SystemAudioLive.shared.samples, "level_db": Double(SystemAudioLive.shared.levelDB), "no_sound": SystemAudioLive.shared.noSound, "lang": lang, "last_take": lastTake, "escape_armed": EscapeKey.shared.armed, "heard": heard, "pid": getpid(),
                                 "time": ISO8601DateFormatter().string(from: Date())]
