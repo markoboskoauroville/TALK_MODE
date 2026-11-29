@@ -5,6 +5,7 @@
 // Marko, 15.11.2026: "when I say real time talk mode, you are waiting for me to pause, then you say something and we kind
 // of do this thing together ... I'm not in front of computer I'm in front of the camera".
 //
+// v21: Escape cancels everything pending (recording, transcription, the unsent words, the spoken answer); open -g talkmode://cancel.
 // Switch: say "real time talk mode" / "talk mode on", and "typing mode" / "talk mode off"; the menu bar
 // item; `open -g talkmode://on|off|toggle|repeat|show`. "Say that again" plays the last answer again (/speak/replay).
 // Debug path (no microphone, no window): TalkMode --test-wav FILE --to-tty /dev/ttysNNN [--lang en] [--pause 1.3]
@@ -12,7 +13,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 20
+let VERSION = 21
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -266,18 +267,27 @@ struct SessionPicker: View {
 struct SendNowButton: View {
     @ObservedObject var talk: Talk
     let size: CGFloat
+    func control(_ word: String, color: Color, line: Color) -> some View {
+        Text(word)
+            .font(.system(size: size, weight: .heavy, design: .rounded))
+            .foregroundStyle(color)
+            .padding(.horizontal, 18).padding(.vertical, 6)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(line, lineWidth: 1))
+            .fixedSize()
+    }
     var body: some View {
         VStack(spacing: 6) {
-            Text(talk.manual ? "STOP AND SEND" : "SEND NOW")
-                .font(.system(size: size, weight: .heavy, design: .rounded))
-                .foregroundStyle(talk.manual ? Ink.red : Ink.text)
-                .padding(.horizontal, 18).padding(.vertical, 6)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(talk.manual ? Ink.red : Ink.dim, lineWidth: 1))
-                .fixedSize()
-                .word(talk.manual ? "Stop and send" : "Send now", id: "send-now") { talk.sendNow() }
-            Text(talk.manual ? "SPACE  ·  stop and send" : "SPACE  ·  record, Space again to send")
+            Flow(spacing: 12) {
+                control(talk.manual ? "STOP AND SEND" : "SEND NOW", color: talk.manual ? Ink.red : Ink.text, line: talk.manual ? Ink.red : Ink.dim)
+                    .word(talk.manual ? "Stop and send" : "Send now", id: "send-now") { talk.sendNow() }
+                if talk.cancellable {                  // v21: beside it while there is something to cancel
+                    control("CANCEL", color: Ink.amber, line: Ink.amber)
+                        .word("Cancel", id: "cancel") { talk.cancelAll("button") }
+                }
+            }
+            Text((talk.manual ? "SPACE  ·  stop and send" : "SPACE  ·  record, Space again to send") + (talk.cancellable ? "     ESC  ·  cancel" : ""))
                 .font(.system(size: max(12, size * 0.45), weight: .semibold, design: .monospaced))
-                .foregroundStyle(Ink.dim).fixedSize()
+                .foregroundStyle(Ink.dim).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -382,7 +392,7 @@ struct Root: View {
         VStack(spacing: 0) {
             TopRow(); Hairline()
             // v16: the cheat sheet (Marko: "at the top of user interface there will be a cheat sheet it will say F1 which switch, F6 which switch")
-            Text(talk.flash.isEmpty ? "F5 TALK MODE · F6 AUTO · F7 SPACE BAR MODE · F8 AUTO SEND WITHOUT ENTER" : talk.flash)
+            Text(talk.flash.isEmpty ? "F5 TALK MODE · F6 AUTO · F7 SPACE BAR MODE · F8 AUTO SEND WITHOUT ENTER · ESC CANCEL" : talk.flash)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(talk.flash.isEmpty ? Ink.dim : Ink.amber)
                 .lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center)
@@ -548,6 +558,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         case "off": Talk.shared.setOn(false)
         case "toggle": Talk.shared.toggle()
         case "repeat": Talk.shared.repeatLast()
+        case "cancel": Talk.shared.cancelAll("url")
         case "show": showWindow()
         case "space-on": SpaceMode.shared.enable()
         case "space-off": SpaceMode.shared.disable("url")
@@ -672,6 +683,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         toggle.target = self; m.addItem(toggle)
         let rec = NSMenuItem(title: t.manual ? "Stop and Send" : "Record (Space in the window)", action: #selector(menuSpace), keyEquivalent: "")
         rec.target = self; m.addItem(rec)
+        let cancel = NSMenuItem(title: "Cancel (Esc)", action: t.cancellable ? #selector(menuCancel) : nil, keyEquivalent: "")
+        cancel.target = self; m.addItem(cancel)
         let mode = NSMenuItem(title: "Auto (off = Manual)", action: #selector(menuMode), keyEquivalent: "")
         mode.target = self; mode.state = t.auto ? .on : .off; m.addItem(mode)
         let sp = NSMenuItem(title: SpaceMode.shared.on ? "Space Bar Mode (keyboard and mouse off): turn off" : "Space Bar Mode (keyboard and mouse off)",
@@ -722,6 +735,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     @objc func menuToggle() { Talk.shared.toggle() }
     @objc func menuSpace() { Talk.shared.spacePressed() }
     @objc func menuSendNow() { Talk.shared.sendNow() }
+    @objc func menuCancel() { Talk.shared.cancelAll("menu") }
     @objc func menuMode() { Talk.shared.auto.toggle() }
     @objc func menuEngines() { showWindow(); Talk.shared.openEngines() }
     @objc func menuRepeat() { Talk.shared.repeatLast() }
@@ -844,6 +858,13 @@ enum Main {
             guard let t = Bench.target(args) else { print("no such target"); exit(1) }
             let (ok, why) = Deliver.send(args.last ?? "", to: t)
             print(ok ? "delivered to \(t.device) › \(t.name)" : "NOT delivered: \(why)"); exit(ok ? 0 : 1)
+        }
+        if args.contains("--escape-check") {      // v21: can Escape be taken as a global key on this Mac? Taken and given back at once
+            _ = NSApplication.shared
+            EscapeKey.shared.set(true)
+            let ok = EscapeKey.shared.armed, st = EscapeKey.shared.lastStatus
+            EscapeKey.shared.set(false)
+            print("escape key: register \(ok ? "ok" : "FAILED") (status \(st)), released \(!EscapeKey.shared.armed)"); exit(ok ? 0 : 1)
         }
         if args.contains("--list-mics") {
             // v20: Talk Mode listens to the Mac's default input (*); a virtual one or a camera is refused (the reason is printed)

@@ -37,7 +37,7 @@ struct DeviceFolder: Identifiable, Hashable {
 
 enum Shell {
     /// a program with a deadline; (exit status, stdout)
-    static func run(_ exe: String, _ args: [String], timeout: Double = 8) -> (Int32, String) {
+    static func run(_ exe: String, _ args: [String], timeout: Double = 8, stop: () -> Bool = { false }) -> (Int32, String) {
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
         p.standardOutput = out; p.standardError = FileHandle.nullDevice
@@ -50,7 +50,7 @@ enum Shell {
         let done = DispatchSemaphore(value: 0)
         reader.async { data = out.fileHandleForReading.readDataToEndOfFile(); done.signal() }
         let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        while p.isRunning && Date() < deadline && !stop() { Thread.sleep(forTimeInterval: 0.02) }
         if p.isRunning { p.terminate(); Thread.sleep(forTimeInterval: 0.2); if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
         _ = done.wait(timeout: .now() + 2)
         return (p.isRunning ? -1 : p.terminationStatus, String(decoding: data, as: UTF8.self))

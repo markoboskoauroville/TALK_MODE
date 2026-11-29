@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Guard, one title only
         run: ./check_one_title.sh
+      - name: Test, the cancel logic
+        run: swiftc -swift-version 5 -parse-as-library -o "$RUNNER_TEMP/cancel-tests" app/Cancel.swift tests/CancelTests.swift && "$RUNNER_TEMP/cancel-tests"
       - name: Build
         run: SIGN=- NO_INSTALL=1 ./build.sh
       - name: Pack

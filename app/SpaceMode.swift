@@ -19,7 +19,7 @@ import ApplicationServices
 final class SpaceMode: ObservableObject {
     static let shared = SpaceMode()
     static let owner = "talkmode-space"
-    static let banner = "SPACE BAR MODE — keyboard and mouse are off · SPACE talks · Esc Esc = exit (Esc once cancels a take) · or press TAKE OVER"
+    static let banner = "SPACE BAR MODE — keyboard and mouse are off · SPACE talks · Esc Esc = exit (Esc once cancels) · or press TAKE OVER"
     static let macroAPI = "http://127.0.0.1:8829"
     static let MACRO_MARK: Int64 = 0x4D41_4352_4F4B        // Macro Recorder's own events pass every lock
 
@@ -200,9 +200,9 @@ final class SpaceMode: ObservableObject {
         let repeatKey = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if code == 53 {                                                    // v15: Esc cancels a take; Esc Esc (within 1 s) = out
             if type == .keyDown, !repeatKey {
-                if Talk.shared.manual {                                    // dictating: one Esc cancels the take and does NOT count toward Esc Esc
+                if Talk.shared.pending.any {                               // v21: one Esc cancels everything pending and does NOT count toward Esc Esc
                     lastEsc = nil
-                    DispatchQueue.main.async { Talk.shared.cancelTake() }
+                    DispatchQueue.main.async { Talk.shared.cancelAll("escape, space bar mode") }
                 } else if let l = lastEsc, Date().timeIntervalSince(l) <= 1.0 {
                     lastEsc = nil
                     DispatchQueue.main.async { self.disable("escape") }

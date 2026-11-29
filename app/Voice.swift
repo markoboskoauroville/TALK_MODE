@@ -9,21 +9,14 @@ enum Voice {
 
     /// one synchronous request (called off the main thread)
     static func request(_ path: String, method: String = "GET", body: Data? = nil, type: String = "application/json",
-                        timeout: Double = 3) -> [String: Any]? {
+                        timeout: Double = 3, job: Job? = nil) -> [String: Any]? {
         guard let url = URL(string: base + path) else { return nil }
         var r = URLRequest(url: url, timeoutInterval: timeout)
         r.httpMethod = method
         if let body { r.httpBody = body; r.setValue(type, forHTTPHeaderField: "Content-Type") }
-        let sem = DispatchSemaphore(value: 0)
-        var out: [String: Any]?
-        URLSession.shared.dataTask(with: r) { d, resp, _ in
-            if let d, (resp as? HTTPURLResponse)?.statusCode ?? 0 < 500 {
-                out = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
-            }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 1)
-        return out
+        let (d, code) = Wire.send(r, timeout: timeout + 1, job: job)
+        guard let d, code < 500 else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     }
 
     static func post(_ path: String, _ json: [String: Any] = [:]) -> [String: Any]? {
@@ -31,8 +24,8 @@ enum Voice {
     }
 
     /// speech to text; lang "en" or "hr"
-    static func hear(_ samples: [Float], lang: String) -> (text: String?, error: String?) {
-        guard let j = request("/hear?lang=\(lang)", method: "POST", body: WAV.data(samples), type: "audio/wav", timeout: 60) else {
+    static func hear(_ samples: [Float], lang: String, job: Job? = nil) -> (text: String?, error: String?) {
+        guard let j = request("/hear?lang=\(lang)", method: "POST", body: WAV.data(samples), type: "audio/wav", timeout: 60, job: job) else {
             return (nil, "the voice engine does not answer")
         }
         if let t = j["text"] as? String { return (t.trimmingCharacters(in: .whitespacesAndNewlines), nil) }
@@ -196,11 +189,13 @@ enum Hearing {
     static let vttBinary = "/Applications/Voice to Text (Mantra).app/Contents/MacOS/Voice to Text (Mantra)"
 
     /// (text, error, how: "Deepgram EN · Frankfurt · 1.1 s")
-    static func hear(_ samples: [Float], lang: String) -> (text: String?, error: String?, via: String) {
+    static func hear(_ samples: [Float], lang: String, job: Job? = nil) -> (text: String?, error: String?, via: String) {
         let wav = WAV.data(samples)
-        if let r = viaAPI(wav, lang: lang) { return r }
-        if let r = viaBinary(wav, lang: lang) { return r }
-        let v = Voice.hear(samples, lang: lang)
+        if let r = viaAPI(wav, lang: lang, job: job) { return r }
+        if job?.cancelled == true { return (nil, nil, "cancelled") }
+        if let r = viaBinary(wav, lang: lang, job: job) { return r }
+        if job?.cancelled == true { return (nil, nil, "cancelled") }
+        let v = Voice.hear(samples, lang: lang, job: job)
         return (v.text, v.error, "MANTRA_VOICE Whisper (Voice to Text did not answer)")
     }
 
@@ -211,18 +206,12 @@ enum Hearing {
         return l
     }
 
-    static func viaAPI(_ wav: Data, lang: String) -> (String?, String?, String)? {
+    static func viaAPI(_ wav: Data, lang: String, job: Job? = nil) -> (String?, String?, String)? {
         guard let url = URL(string: api + "/hear?lang=\(lang)") else { return nil }
         var r = URLRequest(url: url, timeoutInterval: 90)
         r.httpMethod = "POST"; r.httpBody = wav; r.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        let sem = DispatchSemaphore(value: 0)
-        var j: [String: Any]?, code = 0
-        URLSession.shared.dataTask(with: r) { d, resp, _ in
-            code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if let d { j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 95)
+        let (d, code) = Wire.send(r, timeout: 95, job: job)
+        let j = d.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         guard code == 200, let j, j["text"] != nil else { return nil }      // 404: Voice to Text before v23
         let via = label(j["engine"] as? String, j["route"] as? String, j["secs"] as? Double)
         // v13: the engine's own doubt (Whisper no_speech_prob / confidence, when Voice to Text passes them on) = nothing said
@@ -234,14 +223,14 @@ enum Hearing {
         return (nil, err, via)
     }
 
-    static func viaBinary(_ wav: Data, lang: String) -> (String?, String?, String)? {
+    static func viaBinary(_ wav: Data, lang: String, job: Job? = nil) -> (String?, String?, String)? {
         guard FileManager.default.isExecutableFile(atPath: vttBinary) else { return nil }
         let prefs = UserDefaults(suiteName: "com.mantra.voicetotext")
         let engine = prefs?.string(forKey: "engine_" + (lang == "auto" ? "hr" : lang)) ?? "assemblyai"
         let f = FileManager.default.temporaryDirectory.appendingPathComponent("talkmode-\(UUID().uuidString).wav")
         guard (try? wav.write(to: f)) != nil else { return nil }
         defer { try? FileManager.default.removeItem(at: f) }
-        let (st, out) = Shell.run(vttBinary, ["--hear", engine, f.path, lang], timeout: 90)
+        let (st, out) = Shell.run(vttBinary, ["--hear", engine, f.path, lang], timeout: 90, stop: { job?.cancelled == true })
         guard st == 0 else { return nil }
         var text: String?, err: String?, route = "", head = engine
         for line in out.split(separator: "\n").map(String.init) {

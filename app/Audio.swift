@@ -170,6 +170,9 @@ final class VAD {
     var onUtterance: (([Float], Double) -> Void)?      // samples, voice span in seconds
     var onNoise: ((Double) -> Void)?
     var speaking: Bool { inUtt }
+    private var quietHold = QuietHold()
+    /// v21: after a cancel, deaf until the room has been quiet for the whole pause (reset() does not lift it)
+    func holdUntilQuiet() { quietHold.hold() }
 
     func reset() { pending = []; pre = []; inUtt = false; utt = []; startRun = 0; silent = 0; framesIn = 0; lastVoice = 0; voicedFrames = 0; voicedSumDB = 0 }
 
@@ -192,6 +195,7 @@ final class VAD {
             floorDB = min(floorDB, -30)
         }
         let secs = Double(frame) / Ears.rate
+        if quietHold.swallow(voice: voice, secs: secs, pause: pause) { return }
         if !inUtt {
             pre.append(f); if pre.count > 10 { pre.removeFirst() }
             startRun = voice ? startRun + 1 : 0

@@ -58,7 +58,7 @@ enum TalkState: Equatable {
         case .voiceDown: return "The voice engine (MANTRA_VOICE) does not answer; I am trying to start it."
         case .noMic(let why): return "I have no microphone to listen with" + (why.isEmpty ? "." : ": " + why + ".")
         case .noTarget: return "No Claude Code session is chosen; pick one in step 1."
-        case .manual: return "You are recording with Talk Mode; press Space or STOP AND SEND to send it."
+        case .manual: return "You are recording with Talk Mode; press Space or STOP AND SEND to send it, Escape to cancel it."
         case .sending: return "I am sending your recording to the session."
         }
     }
@@ -67,7 +67,7 @@ enum TalkState: Equatable {
 final class Talk: ObservableObject {
     static let shared = Talk()
 
-    @Published private(set) var on: Bool
+    @Published private(set) var on: Bool { didSet { armEscape() } }
     @Published private(set) var state: TalkState = .typing
     @Published private(set) var heard = "" { didSet { heardChanged() } }
     /// v13 (Marko, 15.11.2026: "annoying text ... heard mother what's happening again"): HEARD lives only while the words are
@@ -148,7 +148,17 @@ final class Talk: ObservableObject {
     func earsText(_ code: String) -> String { earsLabel[code] ?? "Voice to Text not answering" }
 
     /// v6: Space / SEND NOW. `manual` (main) is the push-to-talk take; manualOn/manualBuf/forcedFlag live on the work queue
-    @Published private(set) var manual = false
+    @Published private(set) var manual = false { didSet { armEscape() } }
+    // v21: ESCAPE = CANCEL (Cancel.swift, EscapeKey.swift)
+    /// true while Escape has something to stop: the CANCEL control shows and the Escape key is ours
+    @Published private(set) var cancellable = false
+    private var capturing = false { didSet { armEscape() } }     // the detector is inside a sentence (main thread copy)
+    private var jobs: [Job] = []                                 // takes on their way (main thread)
+    private var turn = 0                                         // +1 at every cancel: whatever was born before is ignored
+    private var stopAsked = Date.distantPast
+    private var running = false
+    private var workTurn = 0                                     // the work queue's copy of `turn`
+    private var workCapturing = false
     /// --preview space: the window as it looks with SPACE MODE on (nothing is locked)
     @Published private(set) var spacePreview = false
     /// v7 (Marko, 15.11.2026: "a switch which is like auto advanced mode or manual mode"): AUTO sends after the pause;
@@ -182,9 +192,15 @@ final class Talk: ObservableObject {
     // ------------------------------------------------------------ start
     func start() {
         vad.pause = pause; vad.minLength = minLength
-        vad.onStart = { [weak self] in DispatchQueue.main.async { self?.voiceStarted() } }
+        vad.onStart = { [weak self] in
+            guard let me = self else { return }
+            let born = me.workTurn
+            DispatchQueue.main.async { if born == me.turn { me.voiceStarted() } }
+        }
         vad.onNoise = { [weak self] _ in DispatchQueue.main.async { self?.voiceEnded() } }
-        vad.onUtterance = { [weak self] s, span in self?.utterance(s, span) }
+        vad.onUtterance = { [weak self] s, span in guard let me = self else { return }; me.utterance(s, span, born: me.workTurn) }
+        EscapeKey.shared.onPress = { [weak self] in self?.cancelAll("escape") }
+        running = true
         ears.onSamples = { [weak self] s in self?.work.async { self?.samples(s) } }
         ears.onConfigChange = { [weak self] in self?.restartEars("the audio hardware changed") }
         // v20: a change of the default input or output, made anywhere (this window, Vox, System Settings, a plug): the ears start again
@@ -192,7 +208,8 @@ final class Talk: ObservableObject {
         Gate.shared.startPolling()
         startEars("start")
         refreshSessions()
-        tick = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.update() }
+        let tk = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.update(); self?.armEscape() }
+        RunLoop.main.add(tk, forMode: .common); tick = tk         // common modes: Escape is released also while a menu is open
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.saveState() }      // v20: the live level in state.json
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refreshSessions() }
         saveState()
@@ -213,7 +230,8 @@ final class Talk: ObservableObject {
         lastStart = Date()
         device = Devices.systemDefault()
         let bad = Devices.unusable(device)
-        work.async { self.vad.reset() }
+        work.async { self.vad.reset(); self.workCapturing = false }
+        capturing = false
         if !bad.isEmpty {
             ears.stop(); SystemAudioLive.shared.inactive()
             state = .noMic(bad); note = bad
@@ -253,12 +271,13 @@ final class Talk: ObservableObject {
         }
         let closed = Gate.shared.closed
         if closed {
-            if !wasClosed { vad.reset() }              // a half utterance with the voice in it is thrown away
+            if !wasClosed { vad.reset(); reportCapturing() }     // a half utterance with the voice in it is thrown away
             wasClosed = true
             return
         }
         wasClosed = false
         vad.feed(s)
+        reportCapturing()
         let now = Date()
         if now.timeIntervalSince(lastLevelPush) > 0.1 {
             lastLevelPush = now
@@ -267,28 +286,111 @@ final class Talk: ObservableObject {
         }
     }
 
-    private func utterance(_ s: [Float], _ span: Double) {
+    /// work queue: tell the main thread when the detector enters or leaves a sentence
+    private func reportCapturing() {
+        let c = vad.speaking
+        guard c != workCapturing else { return }
+        workCapturing = c
+        let born = workTurn
+        DispatchQueue.main.async { if born == self.turn { self.capturing = c } }
+    }
+
+    /// `born`: the turn the audio belongs to; after a cancel it is old and the take is dropped
+    private func utterance(_ s: [Float], _ span: Double, born: Int) {
         let forced = forcedFlag
-        let talking = DispatchQueue.main.sync { self.on && (self.auto || forced) }
+        let (talking, live, job): (Bool, Bool, Job?) = DispatchQueue.main.sync {
+            guard born == self.turn else { return (false, false, nil) }
+            let talking = self.on && (self.auto || forced)
+            var job: Job?
+            if talking || forced { job = Job(); self.jobs.append(job!); self.armEscape() }
+            return (talking, true, job)
+        }
+        guard live else { return }
         if !talking && !forced && span > 4 { DispatchQueue.main.async { self.voiceEnded() }; return }   // typing mode: only short phrases
-        DispatchQueue.main.async { if forced { self.state = .sending } else if self.on { self.state = .writing } }
+        DispatchQueue.main.async { guard born == self.turn else { return }; if forced { self.state = .sending } else if self.on { self.state = .writing } }
         let language = Hearing.currentLang() ?? DispatchQueue.main.sync { self.lang }   // v11: Voice to Text's language, now
-        if talking || forced { keepTake(s) }
+        if let job { keepTake(s, job) }
         hearQ.async {
-            let r = Hearing.hear(s, lang: talking || forced ? language : "en")
+            if job?.cancelled == true { return }
+            let r = Hearing.hear(s, lang: talking || forced ? language : "en", job: job)
             DispatchQueue.main.async {
+                guard born == self.turn, job?.cancelled != true else { return }     // cancelled: the late result is ignored
                 if talking { self.heardVia = r.via }
-                self.handle(r.text, error: r.error, forced: forced); self.refreshEars()
+                self.handle(r.text, error: r.error, forced: forced, job: job); self.refreshEars()
                 if self.state == .sending { self.state = self.on ? .listening : .typing }
             }
         }
+    }
+
+    // ------------------------------------------------------------ v21: Escape = cancel
+    /// what Escape would stop now (main thread)
+    var pending: Pending {
+        Pending(recording: manual,
+                capturing: capturing && on && auto,
+                jobs: jobs.filter(\.open).count,
+                replying: on && Gate.shared.speaking && Date().timeIntervalSince(stopAsked) > 1)
+    }
+
+    /// the Escape key is ours exactly while there is something to cancel
+    private func armEscape() {
+        guard running else { return }
+        let now = pending.any
+        EscapeKey.shared.set(now)
+        if now != cancellable { cancellable = now; saveState() }
+    }
+
+    private func finish(_ job: Job?) {
+        guard let job else { return }
+        jobs.removeAll { $0 === job }
+        armEscape()
+    }
+
+    /// Escape, the CANCEL control, the menu, talkmode://cancel: the recording stops and is thrown away, transcriptions
+    /// are stopped and their late results ignored, nothing waiting is sent, the spoken answer stops. TALK MODE stays as it is.
+    @discardableResult
+    func cancelAll(_ why: String) -> Bool {
+        let p = pending
+        guard p.any else { armEscape(); return false }
+        turn += 1
+        let t = turn
+        let wasManual = manual
+        manual = false
+        var dropped = 0
+        for j in jobs where j.cancel() {
+            dropped += 1
+            if !j.text.isEmpty { let w = words(j.text); recent.removeAll { $0.0 == w } }   // saying it again is not a duplicate
+        }
+        jobs = []
+        capturing = false
+        if p.replying { stopAsked = Date(); Voice.stop() }
+        work.async {
+            self.workTurn = t
+            let midSentence = wasManual || self.vad.speaking
+            self.manualOn = false; self.manualBuf = []; self.forcedFlag = false
+            self.vad.reset(); self.workCapturing = false
+            if midSentence { self.vad.holdUntilQuiet() }          // the rest of this sentence is not a new message
+        }
+        if dropped > 0 { heard = "" }
+        switch state {
+        case .manual, .sending, .writing, .hearing: state = on ? .listening : .typing
+        case .thinking where dropped > 0: state = on ? .listening : .typing; thinkingSince = nil
+        default: break
+        }
+        note = "cancelled"
+        NSLog("[Talk] cancelled (%@): recording %d, capturing %d, takes %d, voice %d", why,
+              p.recording ? 1 : 0, p.capturing ? 1 : 0, dropped, p.replying ? 1 : 0)
+        armEscape(); saveState()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if self.note == "cancelled" { self.note = ""; self.saveState() } }
+        return true
     }
 
     // ------------------------------------------------------------ main thread
     private func voiceStarted() { if on, auto, state == .listening { state = .hearing } }
     private func voiceEnded() { if on, state == .hearing { state = .listening } }
 
-    private func handle(_ text: String?, error: String?, forced: Bool = false) {
+    private func handle(_ text: String?, error: String?, forced: Bool = false, job: Job? = nil) {
+        var sending = false
+        defer { if !sending { finish(job) } }                 // a take that goes no further is done
         guard let text else {
             if on { note = error ?? ""; state = .listening }
             if error != nil { Voice.startIfDown() }
@@ -317,12 +419,14 @@ final class Talk: ObservableObject {
         if Phrase.isNoise(text) { ignore(text, "known noise phrase"); return }
         if !forced, let why = duplicate(text) { ignore(text, why); return }
         remember(text)
+        job?.text = text
         if forced, SpaceMode.shared.on, !autoSendNoEnter {       // v16: the take joins the draft; Enter sends it
             draft = draft.isEmpty ? text : draft + " " + text
             heard = ""; note = ""
             return
         }
-        send(text)
+        sending = true
+        send(text, job: job)
     }
 
     // v13 (Marko 15.11.2026, three Whisper hallucinations sent while he was away): dropped ones never reach the session; they show
@@ -352,13 +456,19 @@ final class Talk: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if self.note == mine { self.note = "" } }
     }
 
-    func send(_ text: String) {
-        guard let t = target else { state = .noTarget; note = "Choose the session in ①"; return }
+    func send(_ text: String, job: Job? = nil) {
+        guard let t = target else { finish(job); state = .noTarget; note = "Choose the session in ①"; return }
+        let j = job ?? Job()
+        j.text = text
+        if !jobs.contains(where: { $0 === j }) { jobs.append(j) }
+        armEscape()
         heard = text
         state = .thinking
         thinkingSince = Date()
         DispatchQueue.global().async {
             Voice.seen()                                   // REPLAY starts from the answer to these words
+            guard j.commit() else { return }               // cancelled before the words left: nothing is typed
+            DispatchQueue.main.async { self.finish(j) }    // from here Escape is the other apps' again
             let (ok, why) = Deliver.send(text, to: t)
             DispatchQueue.main.async {
                 if !ok {
@@ -462,34 +572,29 @@ final class Talk: ObservableObject {
     func startManual() {
         manual = true; state = .manual; note = ""
         if Gate.shared.speaking { Voice.stop() }
-        work.async { self.vad.reset(); self.manualBuf = []; self.manualOn = true }
+        work.async { self.vad.reset(); self.manualBuf = []; self.manualOn = true; self.workCapturing = false }
+        capturing = false
         saveState()
     }
 
     /// SEND NOW: the take (Space) or the sentence being heard (the detector) is written down and sent at once
-    /// v15: Esc while a Space take is recording: stop, throw the take away, nothing is transcribed or sent
-    func cancelTake() {
-        guard manual else { return }
-        manual = false
-        work.async { self.manualOn = false; self.manualBuf = []; self.vad.reset() }
-        note = "cancelled"
-        state = on ? .listening : .typing
-        saveState()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if self.note == "cancelled" { self.note = "" } }
-    }
-
     func sendNow() {
         if manual {
+            let born = turn
+            let waiting = Job(); jobs.append(waiting)           // Escape stays ours between STOP AND SEND and the take
             manual = false; state = .sending; saveState()
             work.async {
+                guard born == self.workTurn else { return }     // cancelled meanwhile
+                defer { DispatchQueue.main.async { self.finish(waiting) } }
                 self.manualOn = false
                 let s = self.manualBuf; self.manualBuf = []
                 self.vad.reset()
                 if Double(s.count) / Ears.rate < 0.3 {
-                    DispatchQueue.main.async { self.note = "nothing was recorded"; self.state = self.on ? .listening : .typing }
+                    DispatchQueue.main.async { guard born == self.turn else { return }
+                        self.note = "nothing was recorded"; self.state = self.on ? .listening : .typing }
                     return
                 }
-                self.forcedFlag = true; self.utterance(s, Double(s.count) / Ears.rate); self.forcedFlag = false
+                self.forcedFlag = true; self.utterance(s, Double(s.count) / Ears.rate, born: born); self.forcedFlag = false
             }
         } else {
             work.async { self.forcedFlag = true; self.vad.forceEnd(); self.forcedFlag = false }
@@ -504,6 +609,7 @@ final class Talk: ObservableObject {
                                         "manual": .manual, "sending": .sending]
         state = all[what] ?? .listening
         manual = what == "manual"
+        cancellable = ["manual", "hearing", "writing", "sending", "speaking"].contains(what)
         spacePreview = what == "space"
         draft = what == "space" ? "Please check the render of the second version" : ""
         if what == "engines" {
@@ -574,25 +680,27 @@ final class Talk: ObservableObject {
     /// memory for the engines (the WAV is never written by Talk Mode), and every take is archived ONLY as AAC in MP4,
     /// mono, 32 kbit/s, as TTT's archive (MaEncoder.kt): takes/<time>.m4a, the newest 50.
     private(set) var lastTake = ""
-    private func keepTake(_ s: [Float]) {
+    private func keepTake(_ s: [Float], _ job: Job) {
         DispatchQueue.global(qos: .utility).async {
             let dir = Talk.stateFile.deletingLastPathComponent().appendingPathComponent("takes")
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HH-mm-ss-SSS"
             let url = dir.appendingPathComponent(f.string(from: Date()) + ".m4a")
+            if job.cancelled { return }
             guard AAC.write(s, to: url) else { NSLog("[Talk] AAC archive failed: %@", url.path); return }
+            guard job.attach(url) else { return }                 // cancelled while it was written: deleted
             let all = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".m4a") || $0.hasSuffix(".wav") }.sorted()
             for old in all where old.hasSuffix(".wav") { try? fm.removeItem(at: dir.appendingPathComponent(old)) }   // v9's WAVs: never kept
             for old in all.filter({ $0.hasSuffix(".m4a") }).dropLast(50) { try? fm.removeItem(at: dir.appendingPathComponent(old)) }
-            DispatchQueue.main.async { self.lastTake = url.path; self.saveState() }
+            DispatchQueue.main.async { guard !job.cancelled else { return }; self.lastTake = url.path; self.saveState() }
         }
     }
 
     func saveState() {
         let j: [String: Any] = ["on": on, "state": state.word, "plain": state.plain, "target": target?.name ?? "", "target_device": target?.device ?? "", "target_id": target?.id ?? "", "heard_via": heardVia,
                                 "mic": device?.name ?? "", "speaker": SystemAudioLive.shared.output?.name ?? "", "mic_problem": Devices.unusable(device),
-                                "samples_in": SystemAudioLive.shared.samples, "level_db": Double(SystemAudioLive.shared.levelDB), "no_sound": SystemAudioLive.shared.noSound, "lang": lang, "space_mode": SpaceMode.shared.on, "draft": draft, "auto_send_no_enter": autoSendNoEnter, "last_take": lastTake, "mode": auto ? "AUTO" : "MANUAL", "heard": heard, "pid": getpid(),
+                                "samples_in": SystemAudioLive.shared.samples, "level_db": Double(SystemAudioLive.shared.levelDB), "no_sound": SystemAudioLive.shared.noSound, "lang": lang, "space_mode": SpaceMode.shared.on, "draft": draft, "auto_send_no_enter": autoSendNoEnter, "last_take": lastTake, "escape_armed": EscapeKey.shared.armed, "mode": auto ? "AUTO" : "MANUAL", "heard": heard, "pid": getpid(),
                                 "time": ISO8601DateFormatter().string(from: Date())]
         if let d = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted]) { try? d.write(to: Talk.stateFile, options: .atomic) }
     }
