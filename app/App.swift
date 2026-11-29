@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 23
+let VERSION = 24
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -128,8 +128,7 @@ struct OnOff: View {
             .contentShape(Rectangle()).onTapGesture { isOn.toggle() }
             .accessibilityHidden(true)
         }
-        .fixedSize(horizontal: true, vertical: false)
-    }
+    }                      // the caption wraps in a narrow window (a fixed width pushed the gear off the edge in v23)
 }
 
 struct Hairline: View { var body: some View { Rectangle().fill(Ink.line).frame(height: 1) } }
