@@ -13,7 +13,7 @@ final class StatusBand: NSView {
     static let floorDB: Float = -54
     var word = "" { didSet { if word != oldValue { needsDisplay = true } } }
     var wordColor: NSColor = .white { didSet { if wordColor != oldValue { needsDisplay = true } } }
-    var locked = false { didSet { if locked != oldValue { needsDisplay = true } } }
+    var locked = false          // unused since v22 (no Space Bar Mode) { didSet { if locked != oldValue { needsDisplay = true } } }
     var meterDB: Float? {
         didSet {
             if let db = meterDB { peak = max(db, peak - 0.35) } else { peak = StatusBand.floorDB }

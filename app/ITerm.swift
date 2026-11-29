@@ -1,6 +1,6 @@
 // ITerm.swift: the Claude Code sessions are iTerm2 sessions. Listed and written to by iTerm2's AppleScript: `write text`
 // goes to that one session, wherever it is, without bringing anything to the front and without a keystroke into any
-// other app. The text first (newline NO), 0.6 s, then Return (the proven way, ELEVATE_MEDIA_MONITOR tools/embrain.py:
+// other app. The text first (newline NO); with AUTO SEND on, 0.6 s, then Return (the proven way, ELEVATE_MEDIA_MONITOR tools/embrain.py:
 // text and Return together can land as a pasted line that is not sent).
 import Foundation
 
@@ -56,8 +56,10 @@ enum ITerm {
             repeat with aSes in sessions of aTab
               if (id of aSes) is sid then
                 tell aSes to write text msg newline NO
-                delay 0.6
-                tell aSes to write text "" newline YES
+                if (item 3 of argv) is "send" then
+                  delay 0.6
+                  tell aSes to write text "" newline YES
+                end if
                 return "ok"
               end if
             end repeat
@@ -93,10 +95,9 @@ enum ITerm {
         return byActive.first
     }
 
-    /// the words, then Return; true when the session was found
-    static func write(_ text: String, to sessionID: String) -> Bool {
-        let one = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        guard !one.isEmpty else { return false }
-        return osa(writeScript, [sessionID, one], timeout: 10) == "ok"
+    /// the words, then Return when `submit`; true when the session was found. `line` is one line (Typing.line).
+    static func write(_ line: String, to sessionID: String, submit: Bool) -> Bool {
+        guard !line.isEmpty else { return false }
+        return osa(writeScript, [sessionID, line, submit ? "send" : "type"], timeout: 10) == "ok"
     }
 }

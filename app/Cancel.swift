@@ -5,11 +5,9 @@ import Foundation
 
 /// everything Escape would stop right now; `any` false = Escape is not ours and goes to the other apps
 struct Pending: Equatable {
-    var recording = false      // a Space take is being recorded
-    var capturing = false      // the detector is recording a sentence that would be sent (talk mode on, AUTO)
+    var recording = false      // a take is being recorded
     var jobs = 0               // takes being turned into text, or not yet typed into the session
-    var replying = false       // talk mode on and the voice is speaking the answer
-    var any: Bool { recording || capturing || jobs > 0 || replying }
+    var any: Bool { recording || jobs > 0 }
 }
 
 /// One take on its way. It ends one of two ways, whichever comes first: cancel() (its files are deleted, its requests
@@ -54,21 +52,6 @@ final class Job: @unchecked Sendable {
         lock.lock()
         if dead { lock.unlock(); try? FileManager.default.removeItem(at: file); return false }
         files.append(file); lock.unlock()
-        return true
-    }
-}
-
-/// After a cancel in the middle of a sentence the detector stays deaf until the room has been quiet for the whole pause,
-/// so the rest of the cancelled sentence never becomes a new message.
-struct QuietHold {
-    private(set) var held = false
-    private var quiet = 0.0
-    mutating func hold() { held = true; quiet = 0 }
-    /// one frame; true = swallow it
-    mutating func swallow(voice: Bool, secs: Double, pause: Double) -> Bool {
-        guard held else { return false }
-        quiet = voice ? 0 : quiet + secs
-        if quiet >= pause - 0.0001 { held = false }
         return true
     }
 }

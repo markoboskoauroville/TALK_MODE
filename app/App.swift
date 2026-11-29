@@ -1,19 +1,14 @@
-// Talk Mode (Mantra): a real conversation with a Claude Code session, hands free. Marko talks and pauses; his words are
-// written into the chosen session (iTerm2, `write text`, then Return); Claude answers aloud (langsay through MANTRA_VOICE);
-// while the voice talks Talk Mode does not listen; then it listens again. The window says where we are in words big
-// enough to read from the camera, three metres away: LISTENING · HEARD: "…" · CLAUDE IS THINKING · SPEAKING.
-// Marko, 15.11.2026: "when I say real time talk mode, you are waiting for me to pause, then you say something and we kind
-// of do this thing together ... I'm not in front of computer I'm in front of the camera".
-//
-// v21: Escape cancels everything pending (recording, transcription, the unsent words, the spoken answer); open -g talkmode://cancel.
-// Switch: say "real time talk mode" / "talk mode on", and "typing mode" / "talk mode off"; the menu bar
-// item; `open -g talkmode://on|off|toggle|repeat|show`. "Say that again" plays the last answer again (/speak/replay).
-// Debug path (no microphone, no window): TalkMode --test-wav FILE --to-tty /dev/ttysNNN [--lang en] [--pause 1.3]
+// Talk Mode (Mantra): push to talk with a Claude Code session. Press Space in the window, speak, press Space again: the
+// words are written down and typed into the chosen session (iTerm2 `write text`, nothing comes to the front, no keystroke
+// into any other app). One switch (v22), AUTO SEND: on = Return is pressed too; off = typed only. Escape cancels
+// everything pending (v21). The window says where we are in one word big enough to read from three metres.
+// `open -g talkmode://show|repeat|cancel`. "Say the Last Answer Again" (menu) plays the last answer (/speak/replay).
+// Debug path (no window): TalkMode --list-sessions; --deliver <id> [--type-only] "text" (only into a throwaway session).
 import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 21
+let VERSION = 22
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -38,28 +33,19 @@ enum Ink {
     }
     static func ns(_ s: TalkState) -> NSColor {
         switch s {
-        case .listening: return nsHex(0x33D17A)
-        case .hearing, .manual: return nsHex(0xFF5A4F)
-        case .writing, .thinking, .sending: return nsHex(0x9B8CFF)
-        case .speaking: return nsHex(0xE8743B)
-        case .typing, .recording: return nsHex(0x7A8087)
-        case .voiceDown, .noMic, .noTarget: return nsHex(0xF0A030)
+        case .manual: return nsHex(0xFF5A4F)
+        case .sending: return nsHex(0x9B8CFF)
+        case .ready: return nsHex(0x7A8087)
+        case .noMic, .noTarget: return nsHex(0xF0A030)
         }
     }
 
     static func of(_ s: TalkState) -> Color {
         switch s {
-        case .listening: return green
-        case .hearing: return red
-        case .writing: return violet
-        case .thinking: return violet
-        case .speaking: return orange
-        case .typing: return grey
         case .manual: return red
-        case .recording: return grey
-        case .voiceDown, .noMic: return amber
         case .sending: return violet
-        case .noTarget: return amber
+        case .ready: return grey
+        case .noMic, .noTarget: return amber
         }
     }
 }
@@ -128,18 +114,13 @@ struct OnOff: View {
     let id: String
     @Binding var isOn: Bool
     var tint: Color = Ink.green
-    var key = ""
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             Toggle(title, isOn: $isOn)
                 .toggleStyle(.switch).controlSize(.large).labelsHidden().tint(tint)
                 .accessibilityLabel(title).accessibilityIdentifier(id)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title).font(.system(size: 15, weight: .bold, design: .monospaced)).foregroundStyle(isOn ? Ink.text : Ink.grey)
-                    if !key.isEmpty { Text(key).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
-                        .padding(.horizontal, 4).overlay(RoundedRectangle(cornerRadius: 3).stroke(Ink.dim, lineWidth: 1)) }
-                }
+                Text(title).font(.system(size: 15, weight: .bold, design: .monospaced)).foregroundStyle(isOn ? Ink.text : Ink.grey)
                 Text(caption).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -189,7 +170,6 @@ struct Cell<V: View>: View {
 // ---------------------------------------------------------------- the window
 struct TopRow: View {
     @AppStorage("onTop") private var onTop = false
-    @ObservedObject var space = SpaceMode.shared
     var body: some View {
         GeometryReader { tg in ZStack {
             if tg.size.width >= 520 {          // a narrow window has no room for the title between the words (the window is small, not cut)
@@ -200,10 +180,6 @@ struct TopRow: View {
                 Text("ON").foregroundStyle(Ink.green)
                 Text("OFF").foregroundStyle(Ink.grey).word("Off, quit Talk Mode", id: "off") { DispatchQueue.main.async { NSApp.terminate(nil) } }
                 Spacer()
-                if !space.trusted && App.shot == nil {      // v11: Space Bar Mode's keyboard tap needs Accessibility (never allowed for him)
-                    Text("PERMISSIONS").foregroundStyle(Ink.amber)
-                        .word("Permissions: Accessibility for Space Bar Mode", id: "permissions") { SpaceMode.openAccessibilitySettings() }
-                }
                 Text("v\(VERSION)").foregroundStyle(Ink.dim)
                 Text("TOP").foregroundStyle(onTop ? Ink.green : Ink.grey)
                     .word("Top", id: "top", value: onTop ? "on" : "off") { onTop.toggle(); TopRow.float(onTop) }
@@ -263,8 +239,8 @@ struct SessionPicker: View {
     }
 }
 
-/// v6: SEND NOW (the sentence goes now, no waiting for the pause); while a Space take runs it is STOP AND SEND
-struct SendNowButton: View {
+/// the one button of the take: RECORD, then STOP AND SEND (or STOP AND TYPE when AUTO SEND is off); CANCEL beside it
+struct TakeButton: View {
     @ObservedObject var talk: Talk
     let size: CGFloat
     func control(_ word: String, color: Color, line: Color) -> some View {
@@ -276,16 +252,18 @@ struct SendNowButton: View {
             .fixedSize()
     }
     var body: some View {
+        let stop = Typing.stopWord(submit: talk.shownAutoSend)
+        let then = talk.shownAutoSend ? "send" : "type"
         VStack(spacing: 6) {
             Flow(spacing: 12) {
-                control(talk.manual ? "STOP AND SEND" : "SEND NOW", color: talk.manual ? Ink.red : Ink.text, line: talk.manual ? Ink.red : Ink.dim)
-                    .word(talk.manual ? "Stop and send" : "Send now", id: "send-now") { talk.sendNow() }
-                if talk.cancellable {                  // v21: beside it while there is something to cancel
+                control(talk.manual ? stop : "RECORD", color: talk.manual ? Ink.red : Ink.text, line: talk.manual ? Ink.red : Ink.dim)
+                    .word(talk.manual ? stop.capitalized : "Record", id: "record") { talk.spacePressed() }
+                if talk.cancellable {                  // v21: while there is something to cancel
                     control("CANCEL", color: Ink.amber, line: Ink.amber)
                         .word("Cancel", id: "cancel") { talk.cancelAll("button") }
                 }
             }
-            Text((talk.manual ? "SPACE  ·  stop and send" : "SPACE  ·  record, Space again to send") + (talk.cancellable ? "     ESC  ·  cancel" : ""))
+            Text((talk.manual ? "SPACE  ·  stop and \(then)" : "SPACE  ·  record, Space again to \(then)") + (talk.cancellable ? "     ESC  ·  cancel" : ""))
                 .font(.system(size: max(12, size * 0.45), weight: .semibold, design: .monospaced))
                 .foregroundStyle(Ink.dim).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         }
@@ -371,10 +349,6 @@ struct EnginePanel: View {
 
 struct Root: View {
     @ObservedObject var talk = Talk.shared
-    @ObservedObject var space = SpaceMode.shared
-
-    /// a long sentence keeps its last 220 characters on screen (the words are all in the session)
-    func shown(_ s: String) -> String { s.count > 220 ? "…" + s.suffix(220) : s }
 
     var body: some View {
         // v12: the whole window scrolls when the screen is too small for it (the bottom, the switches, is then one scroll away);
@@ -391,14 +365,6 @@ struct Root: View {
     var content: some View {
         VStack(spacing: 0) {
             TopRow(); Hairline()
-            // v16: the cheat sheet (Marko: "at the top of user interface there will be a cheat sheet it will say F1 which switch, F6 which switch")
-            Text(talk.flash.isEmpty ? "F5 TALK MODE · F6 AUTO · F7 SPACE BAR MODE · F8 AUTO SEND WITHOUT ENTER · ESC CANCEL" : talk.flash)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(talk.flash.isEmpty ? Ink.dim : Ink.amber)
-                .lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center)
-                .padding(.horizontal, 10).padding(.vertical, 5).frame(maxWidth: .infinity)
-                .accessibilityIdentifier("cheat-sheet")
-            Hairline()
             // v20 (Marko, 24.11.2026: "In the main user interface in front, I want to see microphone and speak[er]"): the Mac's
             // default input with its live level and the default output; a click opens the picker, which sets them for the whole Mac
             SystemAudioLines(size: 15).padding(.horizontal, 18).padding(.vertical, 8)
@@ -414,28 +380,11 @@ struct Root: View {
                         .minimumScaleFactor(0.2)
                         .frame(maxHeight: max(40, g.size.height * 0.5))
                         .accessibilityIdentifier("state")
-                    Text(space.on || talk.spacePreview ? "SPACE BAR MODE · press Space to talk, Space again to send"
-                         : !talk.auto && talk.state == .listening ? "manual: press Space to talk, Space again to send" : talk.state.hint)
+                    Text(talk.state.hint)
                         .font(.system(size: max(12, big * 0.13), weight: .medium)).foregroundStyle(Ink.dim)
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("state-hint")
-                    if !talk.draft.isEmpty {
-                        VStack(spacing: 4) {
-                            (Text("DRAFT: ").foregroundColor(Ink.dim) + Text("“\(shown(talk.draft))”").foregroundColor(Ink.text))
-                                .font(.system(size: max(18, big * (talk.draft.count > 90 ? 0.24 : 0.36)), weight: .semibold))
-                                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                            Text("Space adds · Enter sends · Esc clears").font(.system(size: max(12, big * 0.13), weight: .medium)).foregroundStyle(Ink.amber)
-                        }.accessibilityIdentifier("draft")
-                    }
-                    if talk.on && !talk.heard.isEmpty {
-                        (Text("HEARD: ").foregroundColor(Ink.dim) + Text("“\(shown(talk.heard))”").foregroundColor(Ink.text))
-                            .font(.system(size: max(18, big * (talk.heard.count > 90 ? 0.24 : 0.36)), weight: .semibold))
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("heard")
-                            .opacity(talk.heardFresh ? 1 : 0).animation(.easeOut(duration: 0.6), value: talk.heardFresh)
-                    }
-                    SendNowButton(talk: talk, size: max(12, big * 0.2))
+                    TakeButton(talk: talk, size: max(12, big * 0.2))
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, g.size.width < 500 ? 10 : 28)
@@ -451,9 +400,7 @@ struct Root: View {
         .foregroundStyle(Ink.text)
     }
 
-    /// v11 (Marko, 15.11.2026: "These are unnecessary parts, language, ears ... language is in my transcription blob"):
-    /// the window keeps the state, HEARD, SEND NOW, ① TALK TO and the switches; microphone, pause, noise limit, say it
-    /// again and the engines are in the menu bar's TALK menu.
+    /// ① the session, ② the one switch (v22)
     var steps: some View {
         VStack(alignment: .leading, spacing: 12) {
             Flow(spacing: 30) {
@@ -463,20 +410,12 @@ struct Root: View {
                 }
                 HStack(spacing: 8) {
                     StepNumber(n: 2)
-                    OnOff(title: "TALK MODE", caption: talk.on ? "listening and sending" : "typing: only the switch phrase",
-                          id: "talk-mode", isOn: Binding(get: { talk.on }, set: { talk.setOn($0) }), key: "F5")
+                    OnOff(title: "AUTO SEND", caption: "on: typed and sent  ·  off: typed only, you press Return",
+                          id: "auto-send", isOn: Binding(get: { talk.shownAutoSend }, set: { talk.autoSend = $0 }))
                 }
-                OnOff(title: talk.auto ? "AUTO" : "MANUAL", caption: talk.auto ? "sends after the pause" : "SPACE records, SPACE sends",
-                      id: "auto", isOn: Binding(get: { talk.auto }, set: { talk.auto = $0 }), key: "F6")
-                OnOff(title: "SPACE BAR MODE", caption: space.on || talk.spacePreview ? "Space talks · keyboard and mouse off" : "Space starts and sends your voice, anywhere; keyboard and mouse off",
-                      id: "space-mode", isOn: Binding(get: { space.on || space.starting || talk.spacePreview },
-                                                      set: { v in v ? space.enable() : space.disable("switch") }), tint: Ink.orange, key: "F7")
-                OnOff(title: "AUTO SEND WITHOUT ENTER", caption: talk.autoSendNoEnter ? "each Space take is sent at once" : "off: Space adds to the draft, Enter sends",
-                      id: "auto-send", isOn: Binding(get: { talk.autoSendNoEnter }, set: { talk.autoSendNoEnter = $0 }), key: "F8")
             }
-            let n = space.note.isEmpty ? talk.note : space.note
-            if !n.isEmpty {
-                Text(n).font(.system(size: 13)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
+            if !talk.note.isEmpty {
+                Text(talk.note).font(.system(size: 13)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("note")
             }
         }
@@ -507,7 +446,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         makeWindow()
         if let i = CommandLine.arguments.firstIndex(of: "--preview") {      // the window alone, for a screenshot: no ears, no sessions
             let a = CommandLine.arguments
-            Talk.shared.preview(i + 1 < a.count ? a[i + 1] : "listening")
+            let sw = a.firstIndex(of: "--auto-send").flatMap { $0 + 1 < a.count ? a[$0 + 1] == "on" : nil }
+            Talk.shared.preview(i + 1 < a.count ? a[i + 1] : "ready", autoSend: sw)
             if let j = a.firstIndex(of: "--size"), j + 1 < a.count {
                 let p = a[j + 1].split(separator: "x").compactMap { Double($0) }
                 if p.count == 2 { window?.setContentSize(NSSize(width: p[0], height: p[1])) }
@@ -522,9 +462,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             }
             return
         }
-        // v7: no global shortcut (Marko, 15.11.2026: "this shortcut is not necessary ... we have mode Auto Advanced and Manual and we have spacebar")
-        // listening goes on with the window behind others (no App Nap)
-        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "listening for Marko")
+        // a take goes on with the window behind others (no App Nap)
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "recording for Marko")
         Talk.shared.start()
         // v6: Space records and sends, only while this window is in front (a local monitor never sees other apps' keys)
         spaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
@@ -538,8 +477,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
                 default: break
                 }
             }
-            if !e.isARepeat, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-               let i = Talk.fKeyCodes.firstIndex(of: Int64(e.keyCode)) { Talk.shared.toggleSwitch(i); return nil }   // v16: F5..F8 while in front
             guard e.keyCode == 49, !e.isARepeat,
                   e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
                   NSApp.isActive, let w = self?.window, w.isKeyWindow, !(w.firstResponder is NSTextView) else { return e }
@@ -554,15 +491,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         guard let s = e.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue, let u = URL(string: s) else { return }
         let what = (u.host ?? u.path).lowercased()
         switch what {
-        case "on": Talk.shared.setOn(true)
-        case "off": Talk.shared.setOn(false)
-        case "toggle": Talk.shared.toggle()
         case "repeat": Talk.shared.repeatLast()
         case "cancel": Talk.shared.cancelAll("url")
         case "show": showWindow()
-        case "space-on": SpaceMode.shared.enable()
-        case "space-off": SpaceMode.shared.disable("url")
-        case "space-test": SpaceMode.shared.enable(testSeconds: 10)      // the self-disabling test: off by itself after 10 s
         default: NSLog("[Talk] unknown url %@", s)
         }
     }
@@ -646,32 +577,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     /// the hover card (kit menubar-hover): what it is, the state, what it is doing now
     func hoverContent() -> HoverCard.Content {
         let t = Talk.shared
-        var lines = ["Mode: " + (t.auto ? "AUTO" : "manual") + (t.autoSendNoEnter ? " · send without Enter" : ""),
-                     "Space Bar Mode: " + (SpaceMode.shared.on ? "ON, keyboard and mouse off" : "off"),
-                     "Draft: " + (t.draft.isEmpty ? "empty" : "\(t.draft.count) characters")]
+        var lines = ["Auto send: " + (t.autoSend ? "ON, a take is sent" : "OFF, typed only")]
         let live = SystemAudioLive.shared
         lines.append("Microphone: " + (live.input?.name ?? "none") + (live.inputWarning.isEmpty ? "" : " · " + live.inputWarning))
         lines.append("Speaker: " + (live.output?.name ?? "none"))
         return HoverCard.Content(name: "Talk Mode (Mantra)", what: "Talk to a Claude session by voice",
-                                 state: t.on ? t.state.word : "OFF", stateColor: Ink.ns(t.state), lines: lines)
+                                 state: t.state.word, stateColor: Ink.ns(t.state), lines: lines)
     }
 
-    /// the one-word state with the live VU meter, the same words and colours as the window; a padlock while Space Bar Mode holds the lock
+    /// the one-word state with the live VU meter, the same words and colours as the window
     func refreshStatusItem() {
         let t = Talk.shared
-        var shownWord = t.state.word
-        if !t.flash.isEmpty { shownWord = t.flash }
-        else if !t.draft.isEmpty { shownWord += " ✎ " + (t.draft.count > 22 ? "…" + t.draft.suffix(22) : t.draft) }
-        band.word = shownWord
+        band.word = t.state.word
         band.wordColor = Ink.ns(t.state)
-        band.locked = SpaceMode.shared.on
-        band.meterDB = (t.on && t.state != .typing) ? t.levelDB : nil
+        band.meterDB = t.state == .manual ? t.levelDB : nil
         guard let s = status, let button = s.button else { return }
         let w = band.wantedWidth
         if abs(s.length - (w + 6)) > 0.5 { s.length = w + 6 }
         let h = max(18, button.bounds.height - 4)
         band.frame = NSRect(x: 3, y: (button.bounds.height - h) / 2, width: w, height: h)
-        button.toolTip = t.state.hint + (SpaceMode.shared.on ? " · Space Bar Mode: keyboard and mouse are off" : "")
+        button.toolTip = t.state.hint
     }
 
     func menuNeedsUpdate(_ m: NSMenu) {
@@ -679,19 +604,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         m.removeAllItems()
         m.addItem(withTitle: t.state.word, action: nil, keyEquivalent: "")
         m.addItem(.separator())
-        let toggle = NSMenuItem(title: t.on ? "Typing Mode (talk mode off)" : "Talk Mode On", action: #selector(menuToggle), keyEquivalent: "")
-        toggle.target = self; m.addItem(toggle)
-        let rec = NSMenuItem(title: t.manual ? "Stop and Send" : "Record (Space in the window)", action: #selector(menuSpace), keyEquivalent: "")
+        let rec = NSMenuItem(title: t.manual ? Typing.stopWord(submit: t.autoSend).capitalized : "Record (Space in the window)", action: #selector(menuSpace), keyEquivalent: "")
         rec.target = self; m.addItem(rec)
         let cancel = NSMenuItem(title: "Cancel (Esc)", action: t.cancellable ? #selector(menuCancel) : nil, keyEquivalent: "")
         cancel.target = self; m.addItem(cancel)
-        let mode = NSMenuItem(title: "Auto (off = Manual)", action: #selector(menuMode), keyEquivalent: "")
-        mode.target = self; mode.state = t.auto ? .on : .off; m.addItem(mode)
-        let sp = NSMenuItem(title: SpaceMode.shared.on ? "Space Bar Mode (keyboard and mouse off): turn off" : "Space Bar Mode (keyboard and mouse off)",
-                            action: #selector(menuSpaceMode), keyEquivalent: "")
-        sp.target = self; sp.state = SpaceMode.shared.on ? .on : .off; m.addItem(sp)
         let eng = NSMenuItem(title: "Engines… (Voice to Text)", action: #selector(menuEngines), keyEquivalent: ""); eng.target = self; m.addItem(eng)
-        let now = NSMenuItem(title: "Send Now", action: #selector(menuSendNow), keyEquivalent: ""); now.target = self; m.addItem(now)
         let again = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: ""); again.target = self; m.addItem(again)
         m.addItem(.separator())
         let ses = NSMenuItem(title: "Talk To", action: nil, keyEquivalent: ""), sm = NSMenu()
@@ -712,19 +629,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         mic.submenu = SystemAudio.menu(input: true); m.addItem(mic)
         let spk = NSMenuItem(title: "Speaker · " + (live.output?.name ?? "none"), action: nil, keyEquivalent: "")
         spk.submenu = SystemAudio.menu(input: false); m.addItem(spk)
-        // v11: what left the window lives here: the pause and the noise limit (the language is Voice to Text's own pill)
-        let pz = NSMenuItem(title: String(format: "Pause That Ends a Sentence · %.1f s", t.pause), action: nil, keyEquivalent: ""), pm = NSMenu()
-        for v in [0.8, 1.0, 1.3, 1.6, 2.0, 2.5, 3.0] {
-            let i = NSMenuItem(title: String(format: "%.1f s", v), action: #selector(menuPause(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = v; i.state = abs(t.pause - v) < 0.05 ? .on : .off; pm.addItem(i)
-        }
-        pz.submenu = pm; m.addItem(pz)
-        let nz = NSMenuItem(title: String(format: "Shorter Is a Noise · %.1f s", t.minLength), action: nil, keyEquivalent: ""), nm = NSMenu()
-        for v in [0.3, 0.4, 0.6, 0.8, 1.0, 1.5] {
-            let i = NSMenuItem(title: String(format: "%.1f s", v), action: #selector(menuNoise(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = v; i.state = abs(t.minLength - v) < 0.05 ? .on : .off; nm.addItem(i)
-        }
-        nz.submenu = nm; m.addItem(nz)
         m.addItem(withTitle: "Language: " + (t.lang == "auto" ? "Auto" : t.lang.uppercased()) + " (set in Voice to Text)", action: nil, keyEquivalent: "")
         m.addItem(.separator())
         let show = NSMenuItem(title: "Show Window", action: #selector(menuShow), keyEquivalent: ""); show.target = self; m.addItem(show)
@@ -732,30 +636,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         t.refreshSessions()
     }
 
-    @objc func menuToggle() { Talk.shared.toggle() }
     @objc func menuSpace() { Talk.shared.spacePressed() }
-    @objc func menuSendNow() { Talk.shared.sendNow() }
     @objc func menuCancel() { Talk.shared.cancelAll("menu") }
-    @objc func menuMode() { Talk.shared.auto.toggle() }
     @objc func menuEngines() { showWindow(); Talk.shared.openEngines() }
     @objc func menuRepeat() { Talk.shared.repeatLast() }
     @objc func menuShow() { showWindow() }
     @objc func menuSession(_ i: NSMenuItem) {
         if let id = i.representedObject as? String, let s = Talk.shared.folders.flatMap(\.sessions).first(where: { $0.id == id }) { Talk.shared.choose(s) }
     }
-    @objc func menuSpaceMode() { SpaceMode.shared.toggle() }
-    @objc func menuPause(_ i: NSMenuItem) { if let v = i.representedObject as? Double { Talk.shared.pause = v } }
-    @objc func menuNoise(_ i: NSMenuItem) { if let v = i.representedObject as? Double { Talk.shared.minLength = v } }
-    func applicationWillTerminate(_ n: Notification) { SpaceMode.shared.disable("quit", speak: false) }
-
     private func mainMenu() {
         let m = NSMenu()
         let appItem = NSMenuItem(), appMenu = NSMenu()
         appMenu.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; m.addItem(appItem)
         let talkItem = NSMenuItem(), talkMenu = NSMenu(title: "Talk")
-        let t = NSMenuItem(title: "Talk Mode On / Typing Mode", action: #selector(menuToggle), keyEquivalent: "")
-        t.target = self; talkMenu.addItem(t)
         let r = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: "r")
         r.target = self; talkMenu.addItem(r)
         talkItem.submenu = talkMenu; m.addItem(talkItem)
@@ -763,86 +657,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     }
 }
 
-// ---------------------------------------------------------------- the debug path: a WAV instead of the microphone
-/// TalkMode --test-wav FILE --to-tty /dev/ttysNNN [--lang en] [--pause 1.3] [--fast]
-/// The file is fed in real time through the same gate, detector, ears (/hear), phrases and iTerm2 writer as the
-/// microphone; every step is printed as one JSON line. Used to prove the road without a microphone permission.
-enum Bench {
-    static func out(_ j: [String: Any]) {
-        if let d = try? JSONSerialization.data(withJSONObject: j), let s = String(data: d, encoding: .utf8) { print(s); fflush(stdout) }
-    }
-
-    /// --to <id from --list-sessions> (any device), or --to-tty /dev/ttysNNN (any iTerm2 tab, e.g. a throwaway `cat`)
-    static func target(_ a: [String]) -> Target? {
-        func val(_ k: String) -> String? { a.firstIndex(of: k).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
-        if let tty = val("--to-tty"), let tab = ITerm.list().first(where: { $0.tty == tty }) {
-            return Target(kind: .mac, device: "MacBook Pro", key: tab.id, name: tab.name, detail: tty, active: tab.active, deliverable: true, reason: "")
-        }
-        if let id = val("--to") ?? val("--deliver") { return Roster.scan().flatMap(\.sessions).first { $0.id == id } }
-        return nil
-    }
-
-    static func run(_ a: [String]) -> Int32 {
-        func val(_ k: String) -> String? { a.firstIndex(of: k).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
-        guard let path = val("--test-wav") else { return 2 }
-        let lang = val("--lang") ?? "en"
-        let realtime = !a.contains("--fast")
-        var samples: [Float]
-        do { samples = try WAV.load(path) } catch { out(["event": "error", "error": "\(error)"]); return 1 }
-        let secs = Double(samples.count) / Ears.rate
-        samples += [Float](repeating: 0, count: Int(Ears.rate * 3))          // the pause after the last word
-        let target = Bench.target(a)
-        out(["event": "loaded", "file": path, "secs": secs, "target": target?.name ?? "none", "target_id": target?.id ?? ""])
-        let vad = VAD()
-        vad.pause = val("--pause").flatMap(Double.init) ?? 1.3
-        var done: [([Float], Double)] = []
-        var t = 0.0
-        vad.onStart = { out(["event": "voice", "at": String(format: "%.1f", t)]) }
-        vad.onNoise = { span in out(["event": "noise", "span": span]) }
-        vad.onUtterance = { s, span in done.append((s, span)); out(["event": "utterance", "at": String(format: "%.1f", t), "span": span]) }
-        let gate = Gate.shared
-        let chunk = 1600                                                       // 100 ms
-        var fed = 0, gated = 0, sent = 0, heardN = 0, wasClosed = false
-        var i = 0
-        while i < samples.count {
-            let t0 = Date()
-            gate.poll()
-            let slice = Array(samples[i..<min(i + chunk, samples.count)])
-            if gate.closed {
-                if !wasClosed { vad.reset(); out(["event": "gate-closed", "at": String(format: "%.1f", t), "speaking": gate.speaking, "recording": gate.recording]) }
-                wasClosed = true; gated += 1
-            } else {
-                if wasClosed { out(["event": "gate-open", "at": String(format: "%.1f", t)]) }
-                wasClosed = false; vad.feed(slice); fed += 1
-            }
-            i += chunk; t += 0.1
-            while !done.isEmpty {
-                let (s, _) = done.removeFirst()
-                var r: (String?, String?, String)
-                if a.contains("--mantra-voice") { let v = Voice.hear(s, lang: lang); r = (v.text, v.error, "MANTRA_VOICE") }
-                else { let h = Hearing.hear(s, lang: lang); r = (h.text, h.error, h.via) }
-                guard let text = r.0 else { out(["event": "hear-error", "error": r.1 ?? "", "via": r.2]); continue }
-                heardN += 1
-                let p = Phrase.classify(text)
-                out(["event": "heard", "text": text, "via": r.2, "phrase": "\(p)", "noise": Phrase.isNoise(text)])
-                if p == .none, !Phrase.isNoise(text), let tg = target {
-                    let (ok, why) = Deliver.send(text, to: tg)
-                    if ok { sent += 1 }
-                    out(["event": "sent", "ok": ok, "to": tg.name, "device": tg.device, "why": why])
-                }
-            }
-            if realtime { let left = 0.1 - Date().timeIntervalSince(t0); if left > 0 { Thread.sleep(forTimeInterval: left) } }
-        }
-        out(["event": "done", "chunks_fed": fed, "chunks_gated": gated, "heard": heardN, "sent": sent])
-        return 0
-    }
-}
-
 @main
 enum Main {
     static func main() {
         let args = CommandLine.arguments
-        if args.contains("--test-wav") { exit(Bench.run(args)) }
         if args.contains("--list-sessions") {
             let all = Roster.scan()
             for f in all {
@@ -854,10 +672,11 @@ enum Main {
             if let d = Roster.pickDefault(all) { print("default: \(d.device) › \(d.name)") }
             exit(0)
         }
-        if let i = args.firstIndex(of: "--deliver"), i + 1 < args.count {     // --deliver <target id|--to-tty> "text"
-            guard let t = Bench.target(args) else { print("no such target"); exit(1) }
-            let (ok, why) = Deliver.send(args.last ?? "", to: t)
-            print(ok ? "delivered to \(t.device) › \(t.name)" : "NOT delivered: \(why)"); exit(ok ? 0 : 1)
+        if let i = args.firstIndex(of: "--deliver"), i + 1 < args.count {     // --deliver <target id> [--type-only] "text"
+            guard let t = Roster.scan().flatMap(\.sessions).first(where: { $0.id == args[i + 1] }) else { print("no such target"); exit(1) }
+            let submit = !args.contains("--type-only")
+            let (ok, why) = Deliver.send(args.last ?? "", to: t, submit: submit)
+            print(ok ? "\(submit ? "sent" : "typed, not sent,") to \(t.device) › \(t.name)" : "NOT delivered: \(why)"); exit(ok ? 0 : 1)
         }
         if args.contains("--escape-check") {      // v21: can Escape be taken as a global key on this Mac? Taken and given back at once
             _ = NSApplication.shared
@@ -873,12 +692,6 @@ enum Main {
             let why = Devices.unusable(Devices.systemDefault())
             print(why.isEmpty ? "listens to the default input" : "refused: " + why)
             exit(0)
-        }
-        if let i = args.firstIndex(of: "--edge-shot"), i + 1 < args.count {
-            _ = NSApplication.shared
-            var w = 1512, h = 982
-            if let j = args.firstIndex(of: "--size"), j + 1 < args.count { let p = args[j + 1].split(separator: "x").compactMap { Int($0) }; if p.count == 2 { w = p[0]; h = p[1] } }
-            RedEdge.shot(args[i + 1], w, h); exit(0)
         }
         let app = NSApplication.shared
         app.setActivationPolicy(args.contains("--shot") ? .accessory : .regular)

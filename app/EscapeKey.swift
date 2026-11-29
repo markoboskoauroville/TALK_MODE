@@ -1,7 +1,7 @@
 // EscapeKey.swift (v21): Escape as a global key, only while there is something to cancel. A Carbon hot key
 // (RegisterEventHotKey): it needs no macOS permission, it takes the bare Escape from whatever app is in front while it is
 // registered, and the moment it is unregistered Escape goes to the other apps again, untouched. ⌘⌥Esc and every other
-// combination are never taken. In Space Bar Mode the keyboard tap (SpaceMode.filter) sits before it and handles Esc itself.
+// combination are never taken.
 import AppKit
 import Carbon
 

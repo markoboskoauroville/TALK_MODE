@@ -56,8 +56,6 @@ enum Shell {
         return (p.isRunning ? -1 : p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
-    /// one word for a remote shell: 'it''s' quoting
-    static func sq(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 }
 
 enum Roster {
@@ -232,16 +230,15 @@ enum Roster {
 }
 
 enum Deliver {
-    /// the words, then Return, into that one session; (delivered, what went wrong)
-    static func send(_ text: String, to t: Target) -> (Bool, String) {
-        let one = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+    /// the words into that one session, then Return when `submit` (AUTO SEND on); (delivered, what went wrong)
+    static func send(_ text: String, to t: Target, submit: Bool) -> (Bool, String) {
+        let one = Typing.line(text, submit: submit)
         guard !one.isEmpty else { return (false, "nothing to send") }
         switch t.kind {
         case .mac:
-            return ITerm.write(one, to: t.key) ? (true, "") : (false, "\(t.name) was not found in iTerm2")
+            return ITerm.write(one, to: t.key, submit: submit) ? (true, "") : (false, "\(t.name) was not found in iTerm2")
         case .vm:
-            let n = Shell.sq(t.key)
-            let cmd = "tmux send-keys -t \(n) -l \(Shell.sq(one)) && sleep 0.6 && tmux send-keys -t \(n) Enter"
+            let cmd = Typing.tmux(session: t.key, line: one, submit: submit)
             let (st, _) = Shell.run("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", Roster.vmHost, cmd], timeout: 12)
             return st == 0 ? (true, "") : (false, "chromium-vm did not take it (tmux \(t.key))")
         case .phone, .cloud:

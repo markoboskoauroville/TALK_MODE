@@ -1,5 +1,5 @@
 // Audio.swift: the ears of Talk Mode. The Mac's chosen input (never a virtual device, never the camera's audio path),
-// 16 kHz mono, a voice-activity detector that cuts an utterance after a pause, and the WAV that goes to MANTRA_VOICE /hear.
+// 16 kHz mono, and the WAV that goes to the transcription engine.
 import AVFoundation
 import CoreAudio
 
@@ -146,91 +146,6 @@ final class Ears {
     }
 }
 
-/// Voice activity: 30 ms frames, an adaptive noise floor, an utterance starts after 90 ms of voice (with 300 ms before it
-/// kept) and ends after `pause` seconds of silence; one shorter than `minLength` seconds of voice span is a noise.
-final class VAD {
-    let frame = 480                       // 30 ms at 16 kHz
-    var pause = 1.3
-    var minLength = 0.6
-    var maxLength = 60.0
-    private(set) var floorDB: Float = -60
-    private(set) var levelDB: Float = -90
-    private var pending: [Float] = []
-    private var pre: [[Float]] = []
-    private var inUtt = false
-    private var utt: [Float] = []
-    private var startRun = 0
-    private var silent = 0
-    private var framesIn = 0
-    private var lastVoice = 0
-    private var voicedFrames = 0
-    private var voicedSumDB: Float = 0
-    private var floorAtStart: Float = -60
-    var onStart: (() -> Void)?
-    var onUtterance: (([Float], Double) -> Void)?      // samples, voice span in seconds
-    var onNoise: ((Double) -> Void)?
-    var speaking: Bool { inUtt }
-    private var quietHold = QuietHold()
-    /// v21: after a cancel, deaf until the room has been quiet for the whole pause (reset() does not lift it)
-    func holdUntilQuiet() { quietHold.hold() }
-
-    func reset() { pending = []; pre = []; inUtt = false; utt = []; startRun = 0; silent = 0; framesIn = 0; lastVoice = 0; voicedFrames = 0; voicedSumDB = 0 }
-
-    func feed(_ s: [Float]) {
-        pending.append(contentsOf: s)
-        var i = 0
-        while pending.count - i >= frame { step(Array(pending[i..<(i + frame)])); i += frame }
-        if i > 0 { pending.removeFirst(i) }
-    }
-
-    private func step(_ f: [Float]) {
-        var sum: Float = 0
-        for x in f { sum += x * x }
-        let db = 20 * log10(max(sqrt(sum / Float(f.count)), 1e-7))
-        levelDB = db
-        let threshold = max(floorDB + 15, -48)          // v13: real speech energy, a margin above the measured room floor
-        let voice = db > threshold
-        if !voice {                                   // the floor follows the room, quickly down, slowly up
-            floorDB += (db - floorDB) * (db < floorDB ? 0.2 : 0.01)
-            floorDB = min(floorDB, -30)
-        }
-        let secs = Double(frame) / Ears.rate
-        if quietHold.swallow(voice: voice, secs: secs, pause: pause) { return }
-        if !inUtt {
-            pre.append(f); if pre.count > 10 { pre.removeFirst() }
-            startRun = voice ? startRun + 1 : 0
-            if startRun >= 3 {
-                inUtt = true
-                utt = pre.flatMap { $0 }
-                framesIn = pre.count; lastVoice = framesIn; silent = 0
-                voicedFrames = 3; voicedSumDB = db * 3; floorAtStart = floorDB
-                onStart?()
-            }
-            return
-        }
-        utt.append(contentsOf: f); framesIn += 1
-        if voice { silent = 0; lastVoice = framesIn; voicedFrames += 1; voicedSumDB += db } else { silent += 1 }
-        if Double(silent) * secs >= pause || Double(framesIn) * secs >= maxLength { finish(secs) }
-    }
-
-    /// SEND NOW (v6): the utterance ends here, without waiting for the pause; anything over 0.2 s of voice counts
-    func forceEnd() { if inUtt { finish(Double(frame) / Ears.rate, forced: true) } }
-
-    private func finish(_ secs: Double, forced: Bool = false) {
-        inUtt = false
-        let span = Double(lastVoice - min(lastVoice, 10)) * secs     // from the voice start (after the pre-roll) to the last voice
-        let keep = min(utt.count, (lastVoice + 10) * frame)          // 300 ms of silence after the last voice
-        let samples = Array(utt.prefix(keep))
-        utt = []; pre = []; startRun = 0
-        // v13: not just any sound: at least 0.6 s of frames that were really above the floor, and loud enough on average
-        let voicedSecs = Double(voicedFrames) * secs
-        let avgDB = voicedFrames > 0 ? voicedSumDB / Float(voicedFrames) : -90
-        let energetic = forced || (voicedSecs >= minLength && avgDB >= floorAtStart + 18)
-        voicedFrames = 0; voicedSumDB = 0
-        if span >= (forced ? 0.2 : minLength) && energetic { onUtterance?(samples, span) } else { onNoise?(span) }
-    }
-}
-
 enum WAV {
     /// 16-bit PCM mono at 16 kHz, what /hear takes as audio/wav
     static func data(_ s: [Float], rate: Int = 16000) -> Data {
@@ -247,26 +162,6 @@ enum WAV {
         return d
     }
 
-    /// any audio file AVAudioFile reads, as 16 kHz mono (the debug path: --test-wav)
-    static func load(_ path: String) throws -> [Float] {
-        let f = try AVAudioFile(forReading: URL(fileURLWithPath: path))
-        let src = f.processingFormat
-        guard let buf = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: AVAudioFrameCount(f.length)) else { return [] }
-        try f.read(into: buf)
-        guard let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Ears.rate, channels: 1, interleaved: false),
-              let conv = AVAudioConverter(from: src, to: target),
-              let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(Double(f.length) * Ears.rate / src.sampleRate + 1024))
-        else { return [] }
-        var fed = false
-        var err: NSError?
-        conv.convert(to: out, error: &err) { _, st in
-            if fed { st.pointee = .endOfStream; return nil }
-            fed = true; st.pointee = .haveData; return buf
-        }
-        if let err { throw err }
-        guard let p = out.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: p, count: Int(out.frameLength)))
-    }
 }
 
 /// v10: the archive format of TTT (MaEncoder.kt): AAC in MP4, mono, 32 kbit/s, from the 16 kHz take

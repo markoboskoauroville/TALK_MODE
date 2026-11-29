@@ -1,7 +1,7 @@
-// Voice.swift: MANTRA_VOICE at 127.0.0.1:8837 is the only ear and the only mouth (API.md). /hear writes down what Marko
-// said; /speaking says whether the voice is talking (then Talk Mode is deaf, no echo); /speak/replay says the last reply
-// again; /speak/seen marks what was read as heard, so REPLAY starts from the reply after his last words.
-// The gate also closes while a recording is open (MicGuard: ~/.voice/recording.flag, Voice to Text's take-open).
+// Voice.swift: MANTRA_VOICE at 127.0.0.1:8837 is the only mouth (API.md) and the fallback ear. /speaking says whether the
+// voice is talking (a take then leaves those samples out, no echo); /speak/replay says the last reply again; /speak/seen
+// marks what was read as heard, so REPLAY starts from the reply after his last words.
+// The gate also closes while another recording is open (MicGuard: ~/.voice/recording.flag, Voice to Text's take-open).
 import Foundation
 
 enum Voice {
@@ -40,7 +40,6 @@ enum Voice {
         return (on && !paused, true)
     }
 
-    static func say(_ text: String) { DispatchQueue.global().async { _ = post("/speak", ["text": text]) } }
     static func stop() { DispatchQueue.global().async { _ = post("/speak/stop") } }
     static func replay() { DispatchQueue.global().async { _ = post("/speak/replay") } }
     static func seen() { _ = post("/speak/seen") }
@@ -58,7 +57,7 @@ enum Voice {
     }
 }
 
-/// When Talk Mode must not listen: the voice talks (and 400 ms after), or a recording is open.
+/// When a take must leave the samples out: the voice talks (and 400 ms after), or a recording is open.
 final class Gate {
     static let shared = Gate()
     private let lock = NSLock()
@@ -71,7 +70,7 @@ final class Gate {
     var speaking: Bool { lock.lock(); defer { lock.unlock() }; return _speaking }
     var recording: Bool { lock.lock(); defer { lock.unlock() }; return _recording }
     var reachable: Bool { lock.lock(); defer { lock.unlock() }; return _reachable }
-    /// closed: no sample reaches the detector
+    /// closed: the samples are left out of the take
     var closed: Bool {
         lock.lock(); defer { lock.unlock() }
         return _speaking || _recording || Date().timeIntervalSince(_speakEnd) < tail
@@ -106,16 +105,8 @@ final class Gate {
     }
 }
 
-/// The spoken switches. Whisper writes "Real-time talk mode." or "realtime talk mode"; the words are compared without
-/// punctuation, and a phrase counts only when it is (almost) all that was said, so a sentence that mentions "typing mode"
-/// still goes to Claude.
+/// What an engine writes for silence, a cough or a sound: such a take is never sent.
 enum Phrase {
-    case on, off, repeatLast, none
-
-    static let onWords = ["real time talk mode", "realtime talk mode", "talk mode on", "start talk mode", "real time chat mode"]
-    static let offWords = ["typing mode", "talk mode off", "stop talk mode", "end talk mode", "typing mode on"]
-    static let repeatWords = ["say that again", "repeat that", "repeat please", "please repeat", "can you repeat that",
-                              "repeat the last answer", "say it again", "what did you say"]
     /// what Whisper writes for silence or a cough
     static let hallucinations: Set<String> = ["", "you", "thank you for watching", "thanks for watching",
                                               "uh", "um", "hmm", "music", "applause", "subtitles by the amara org community"]
@@ -124,18 +115,6 @@ enum Phrase {
         let low = s.lowercased().replacingOccurrences(of: "-", with: " ")
         let kept = low.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == " " ? Character($0) : " " }
         return String(kept).split(separator: " ").joined(separator: " ")
-    }
-
-    static func classify(_ text: String) -> Phrase {
-        let n = norm(text)
-        let words = n.split(separator: " ").count
-        func hit(_ list: [String]) -> Bool {
-            list.contains { p in n.contains(p) && words <= p.split(separator: " ").count + 3 }
-        }
-        if hit(offWords) { return .off }
-        if hit(onWords) { return .on }
-        if hit(repeatWords) { return .repeatLast }
-        return .none
     }
 
     /// v13: Whisper's silence hallucinations: whole phrases, and openings it invents on room noise ("I'm going to go ...")

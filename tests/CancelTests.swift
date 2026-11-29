@@ -1,4 +1,4 @@
-// The cancel logic alone (app/Cancel.swift), run by the workflow before the build.
+// The cancel and typing logic alone (app/Cancel.swift, app/Typing.swift), run by the workflow before the build.
 import Foundation
 
 @main
@@ -14,10 +14,8 @@ enum CancelTests {
     static func main() {
         // what arms Escape
         check(!Pending().any, "idle: Escape is not ours")
-        check(Pending(recording: true).any, "a Space take arms")
-        check(Pending(capturing: true).any, "a sentence being recorded arms")
+        check(Pending(recording: true).any, "a take arms")
         check(Pending(jobs: 1).any, "a take in flight arms")
-        check(Pending(replying: true).any, "a spoken answer arms")
 
         // cancel during transcription: files deleted, requests stopped, never sent
         let a = Job(), f = tmp(); var stopped = 0
@@ -42,21 +40,16 @@ enum CancelTests {
         check(exists(g), "the archive of a sent take stays")
         try? FileManager.default.removeItem(at: g)
 
-        // the quiet after a cancel
-        var q = QuietHold()
-        check(!q.swallow(voice: true, secs: 0.03, pause: 1.3), "not held: nothing is swallowed")
-        q.hold()
-        var all = true
-        for _ in 0..<200 { all = q.swallow(voice: true, secs: 0.03, pause: 1.3) && all }
-        check(all && q.held, "the same speech is swallowed as long as it goes on")
-        for _ in 0..<30 { _ = q.swallow(voice: false, secs: 0.03, pause: 1.3) }
-        check(q.held, "0.9 s of quiet is not yet the pause")
-        _ = q.swallow(voice: true, secs: 0.03, pause: 1.3)
-        for _ in 0..<30 { _ = q.swallow(voice: false, secs: 0.03, pause: 1.3) }
-        check(q.held, "a word starts the quiet again")
-        for _ in 0..<14 { _ = q.swallow(voice: false, secs: 0.03, pause: 1.3) }
-        check(!q.held, "after the whole pause the ears are open")
-        check(!q.swallow(voice: true, secs: 0.03, pause: 1.3), "the next sentence is recorded")
+        // the one switch: AUTO SEND
+        check(Typing.line(" hello\nthere ", submit: true) == "hello there", "sent: one line")
+        check(Typing.line("hello", submit: false) == "hello ", "typed only: a space after it")
+        check(Typing.line("  ", submit: false) == "", "nothing stays nothing")
+        let on = Typing.tmux(session: "s", line: "it's", submit: true), off = Typing.tmux(session: "s", line: "it's ", submit: false)
+        check(on.hasSuffix("tmux send-keys -t 's' Enter"), "AUTO SEND on presses Enter")
+        check(!off.contains("Enter"), "AUTO SEND off never presses Enter")
+        check(off == "tmux send-keys -t 's' -l -- 'it'\\''s '", "quoting")
+        check(Typing.stopWord(submit: true) == "STOP AND SEND", "button, on")
+        check(Typing.stopWord(submit: false) == "STOP AND TYPE", "button, off")
 
         // an in-flight request stops at once (an address that never answers)
         let c = Job()
@@ -70,6 +63,6 @@ enum CancelTests {
         check(Wire.send(r, timeout: 30, job: c).0 == nil, "a cancelled job asks nothing more")
 
         print("cancel tests: \(passed) passed, \(failed) failed")
-        exit(failed == 0 && passed >= 25 ? 0 : 1)
+        exit(failed == 0 && passed >= 26 ? 0 : 1)
     }
 }

@@ -25,7 +25,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleVersion</key><string>$V</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Talk Mode (Mantra) listens to you, waits for your pause, and writes what you said into the Claude Code session you chose.</string>
+<key>NSMicrophoneUsageDescription</key><string>Talk Mode (Mantra) records you after you press Space and writes what you said into the Claude Code session you chose.</string>
 <key>NSAppleEventsUsageDescription</key><string>Talk Mode (Mantra) writes your spoken words into the chosen Claude Code session in iTerm2.</string>
 <key>CFBundleURLTypes</key><array><dict>
   <key>CFBundleURLName</key><string>community.auroville.talkmode</string>
