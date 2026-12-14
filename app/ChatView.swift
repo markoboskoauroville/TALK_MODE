@@ -480,10 +480,10 @@ struct ChatPanel: View {
     var list: some View {
         Group {
             if chat.showDecisions {
-                if App.shot != nil { decisions.frame(maxHeight: .infinity, alignment: .top) } else { ScrollView { decisions } }
+                if App.shot != nil { decisions.frame(minHeight: 0, maxHeight: .infinity, alignment: .top).clipped() } else { ScrollView { decisions } }
             } else if chat.items.isEmpty { empty }
             else if App.shot != nil {                        // a scroll view draws nothing off screen: the newest, from the bottom
-                rows(Array(chat.items.suffix(12))).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).clipped()
+                rows(Array(chat.items.suffix(12))).frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .bottom).clipped()
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) { rows(chat.items) }
@@ -499,7 +499,7 @@ struct ChatPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             head
-            list.frame(maxHeight: .infinity)
+            list.frame(minHeight: 0, maxHeight: .infinity)          // v27: never taller than the window gives (it pushed the box out)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(dropping ? Ink.orange : .clear, lineWidth: 2))
                 .onDrop(of: [UTType.fileURL], isTargeted: $dropping) { providers in
                     for p in providers {

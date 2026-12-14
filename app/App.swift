@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 26
+let VERSION = 27
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -523,14 +523,14 @@ struct Root: View {
                     Rectangle().fill(Ink.line).frame(width: 1)
                     ChatPanel()
                 }
-                .frame(maxHeight: .infinity)
+                .frame(minHeight: 0, maxHeight: .infinity)
             } else {
                 SessionPicker(talk: talk)
                 stateArea.frame(height: max(150, min(height * 0.26, 260)))
                     .contentShape(Rectangle()).onTapGesture { App.shared.window?.makeFirstResponder(nil) }
                 bottom
                 Hairline()
-                ChatPanel().frame(maxHeight: .infinity)
+                ChatPanel().frame(minHeight: 0, maxHeight: .infinity)
             }
             Hairline()
             StatusLine()
