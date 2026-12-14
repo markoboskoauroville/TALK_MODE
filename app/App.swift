@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 27
+let VERSION = 28
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -179,7 +179,7 @@ struct TopRow: View {
     var body: some View {
         GeometryReader { tg in ZStack {
             if tg.size.width >= 520 {          // a narrow window has no room for the title between the words (the window is small, not cut)
-            (Text("Talk Mode").fontWeight(.bold) + Text(" (Mantra)").fontWeight(.regular))
+            (Text("Talk Mode").fontWeight(.semibold) + Text(" (Mantra)").fontWeight(.regular))
                 .font(.system(size: 15)).foregroundStyle(Ink.text).frame(width: tg.size.width, height: tg.size.height) }
             HStack(spacing: 10) {
                 Spacer().frame(width: 4)
@@ -453,6 +453,7 @@ struct StatusLine: View {
 
 struct Root: View {
     @ObservedObject var talk = Talk.shared
+    @AppStorage("leftPaneWidth28") private var leftWidth: Double = 400        // v28: the divider between the panes moves it
 
     var body: some View {
         GeometryReader { win in
@@ -465,7 +466,7 @@ struct Root: View {
                     .frame(width: win.size.width, height: win.size.height, alignment: .top)
             }
         }
-        .background(Ink.ground)
+        .background(ZStack { Ink.ground; Honeycomb(tint: Ink.text, strength: 0.05) })      // v28: the soft honeycomb (kits/honeycomb)
         .foregroundStyle(Ink.text)
         .tint(Ink.orange)                    // v26: no system blue anywhere (switches, spinners, focus)
     }
@@ -515,12 +516,15 @@ struct Root: View {
             TopRow()
             Hairline()
             if wide {
+                // v28 (Marko, 14.12.2026: "make resizable panels"): a real split, the divider dragged, kept between launches;
+                // Talk Mode at least 300, the messenger at least 380
+                let maxLeft = max(300, Double(width) - 380)
                 HStack(spacing: 0) {
                     VStack(spacing: 0) { SessionPicker(talk: talk); Hairline(); stateArea; bottom }
-                        .frame(width: min(440, max(340, width * 0.34)))
+                        .frame(width: CGFloat(min(maxLeft, max(300, leftWidth))))
                         .contentShape(Rectangle())
                         .onTapGesture { App.shared.window?.makeFirstResponder(nil) }      // a click beside the box: Space records again
-                    Rectangle().fill(Ink.line).frame(width: 1)
+                    SplitHandle(axis: .horizontal, value: $leftWidth, range: 300...maxLeft, id: "divider-panes")
                     ChatPanel()
                 }
                 .frame(minHeight: 0, maxHeight: .infinity)
@@ -535,7 +539,7 @@ struct Root: View {
             Hairline()
             StatusLine()
         }
-        .background(Ink.ground)
+        .background(ZStack { Ink.ground; Honeycomb(tint: Ink.text, strength: 0.05) })      // v28: the soft honeycomb (kits/honeycomb)
         .foregroundStyle(Ink.text)
     }
 }
@@ -767,6 +771,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         let r = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: "r")
         r.target = self; talkMenu.addItem(r)
         talkItem.submenu = talkMenu; m.addItem(talkItem)
+        // v28: THE CAUSE of "I cannot type in a box ... I cannot talk with Speechify to that box": there was no Edit menu, and an
+        // NSTextView gets ⌘V ⌘C ⌘X ⌘A ⌘Z only through the main menu's key equivalents. Speechify's dictation pastes (⌘V), so
+        // nothing arrived. The standard Edit menu, first responder actions (target nil).
+        let editItem = NSMenuItem(), edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z"); redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let pm = edit.addItem(withTitle: "Paste and Match Style", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "v")
+        pm.keyEquivalentModifierMask = [.command, .option, .shift]
+        edit.addItem(withTitle: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit; m.addItem(editItem)
         NSApp.mainMenu = m
     }
 }

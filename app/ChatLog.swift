@@ -27,6 +27,10 @@ struct ChatItem: Codable, Identifiable, Equatable {
     var n: Int? = nil             // its number in the series
     var of: Int? = nil            // how many in the series
     var source: String? = nil     // "voice", "typed", "talkchat", "spoken"
+    // v28: read inside the app (Reader.swift): the Speechify clip and its word marks [char from, char to, seconds from, seconds to]
+    // on the text with single spaces (made by talkchat, never by the voice engine's /speak)
+    var audio: String? = nil
+    var marks: [[Double]]? = nil
 
     var isAsk: Bool { kind == "ask" }
     var isOpen: Bool { isAsk && chosen == nil }
@@ -115,7 +119,7 @@ struct HistoryCursor: Codable, Equatable {
 
 /// one message the session posted with `talkchat` (a JSON file in the inbox folder)
 struct InboxMessage: Equatable {
-    var op: String                 // say, image, ask, remove
+    var op: String                 // say, image, ask, remove; v28: audio (a clip for message `id`), stop (the reading ends)
     var id: String
     var text: String = ""
     var image: String? = nil
@@ -127,10 +131,13 @@ struct InboxMessage: Equatable {
     var from: String = ""
     var sid: String = ""
     var time: Double = 0
+    var audio: String? = nil       // v28
+    var marks: [[Double]] = []     // v28
+    var play: Bool = true          // v28: read it as soon as the clip is there
 
     static func parse(_ d: Data) -> InboxMessage? {
         guard let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-              let op = j["op"] as? String, ["say", "image", "ask", "remove"].contains(op),
+              let op = j["op"] as? String, ["say", "image", "ask", "remove", "audio", "stop"].contains(op),
               let id = j["id"] as? String, !id.isEmpty else { return nil }
         var m = InboxMessage(op: op, id: id)
         m.text = j["text"] as? String ?? ""
@@ -143,6 +150,10 @@ struct InboxMessage: Equatable {
         m.from = j["from"] as? String ?? ""
         m.sid = j["sid"] as? String ?? ""
         m.time = (j["time"] as? NSNumber)?.doubleValue ?? 0
+        m.audio = j["audio"] as? String
+        m.marks = (j["marks"] as? [[NSNumber]] ?? []).map { $0.map(\.doubleValue) }.filter { $0.count >= 3 }
+        m.play = (j["play"] as? Bool) ?? true
+        if op == "audio" && (m.audio ?? "").isEmpty { return nil }
         if op == "ask" && m.options.count < 2 { return nil }
         if op == "image" && (m.image ?? "").isEmpty { return nil }
         if op == "say" && m.text.isEmpty { return nil }

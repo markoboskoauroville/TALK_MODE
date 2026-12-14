@@ -232,6 +232,7 @@ final class Talk: ObservableObject {
         guard !manual else { return }
         manual = true; state = .manual; note = ""; waitingSince = nil
         if Gate.shared.speaking { Voice.stop() }
+        Reader.shared.stop()                                             // v28: he has the floor
         work.async { self.manualBuf = []; self.manualOn = true }
         saveState()
     }
@@ -404,6 +405,7 @@ final class Talk: ObservableObject {
 
     /// v25: the voice is speaking a reply of the session Talk Mode types into
     var replyPlaying: Bool {
+        if Reader.shared.playing { return true }                        // v28: read inside the app
         guard Gate.shared.speaking, let t = target else { return false }
         let w = Gate.shared.who
         return ChatMatch.belongs(Reading(id: 0, time: 0, text: "", from: w.from, sid: w.sid), targetSid: t.sid, targetName: t.name)

@@ -72,6 +72,12 @@ final class Chat: ObservableObject {
         switch m.op {
         case "remove":
             log.remove(m.id); items = log.items
+        case "stop":                                                     // v28: `talkchat stop`
+            Reader.shared.stop()
+        case "audio":                                                    // v28: the clip and word marks of message m.id
+            guard log.items.contains(where: { $0.id == m.id }) else { NSLog("[Chat] audio for unknown %@", m.id); return }
+            log.update(m.id) { $0.audio = m.audio; $0.marks = m.marks.isEmpty ? nil : m.marks }; items = log.items
+            if m.play { Reader.shared.enqueue(m.id) }
         case "image":
             let target = m.replace.flatMap { r in log.items.contains { $0.id == r } ? r : nil }
             if let r = target {
@@ -231,9 +237,20 @@ struct PictureView: View {
 // ---------------------------------------------------------------- the bubbles
 struct Bubble: View {
     let item: ChatItem
+    @ObservedObject var reader = Reader.shared
     static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
     static let day: DateFormatter = { let f = DateFormatter(); f.dateFormat = "d MMM HH:mm"; return f }()
     static func when(_ d: Date) -> String { Calendar.current.isDateInToday(d) ? clock.string(from: d) : day.string(from: d) }
+
+    /// v28 SAY AGAIN: read inside the app; a message without its clip gets one from `talkchat read <id>` (Speechify, word marks)
+    static func readAgain(_ item: ChatItem) {
+        if item.audio.map({ FileManager.default.fileExists(atPath: $0) }) == true { Reader.shared.playNow(item.id); return }
+        guard !Reader.voiceOff else { Talk.shared.say("The voice engine is OFF: nothing is read aloud"); return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/talkchat").path)
+        p.arguments = ["read", item.id]
+        do { try p.run() } catch { Talk.shared.say("talkchat read did not start") }
+    }
 
     func small(_ icon: String, _ word: String, id: String, _ action: @escaping () -> Void) -> some View {
         HStack(spacing: 4) { Image(systemName: icon); Text(word) }.foregroundStyle(Ink.text).word(word.capitalized, id: id, action)
@@ -246,13 +263,19 @@ struct Bubble: View {
             if item.kind == "drawing" {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text("drawing…").foregroundStyle(Ink.dim) }
             } else if !item.text.isEmpty {
-                Text(item.text).font(.system(size: 15)).foregroundStyle(Ink.text)
-                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                if reader.playingID == item.id, let m = item.marks, !m.isEmpty {        // v28: lit like MA Reader Web while read
+                    ReadingText(text: item.text, marks: m, time: reader.time, size: 15, base: Ink.text)
+                        .accessibilityIdentifier("reading")
+                } else {
+                    Text(item.text).font(.system(size: 15)).foregroundStyle(Ink.text)
+                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(.horizontal, 13).padding(.vertical, 9)
         .background(RoundedRectangle(cornerRadius: 13).fill(me ? Ink.amber.opacity(0.13) : Ink.card))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(me ? Ink.amber.opacity(0.45) : Ink.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(me ? Ink.amber.opacity(0.45) : (reader.playingID == item.id ? Ink.orange : Ink.line),
+                                                          lineWidth: reader.playingID == item.id ? 1.5 : 1))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(me ? "chat-marko" : "chat-claude")
         .accessibilityValue(item.text)
@@ -269,8 +292,11 @@ struct Bubble: View {
                     Text(Bubble.when(item.time)).foregroundStyle(Ink.dim)
                     if me && !item.sent { Text("typed, not sent").foregroundStyle(Ink.amber) }
                     if !me && item.kind == "drawing" { small("xmark", "REMOVE", id: "drawing-remove") { Chat.shared.remove(item.id) } }
-                    if !me && item.kind != "drawing" {
-                        if !item.text.isEmpty { small("speaker.wave.2.fill", "SAY AGAIN", id: "say-again") { Voice.sayAgain(item.text) } }
+                    if !me && item.kind != "drawing" && reader.playingID == item.id {      // v28: the reading's own controls
+                        small("stop.fill", "STOP", id: "read-stop") { Reader.shared.stop() }
+                        small("forward.end.fill", "SKIP", id: "read-skip") { Reader.shared.skip() }
+                    } else if !me && item.kind != "drawing" {
+                        if !item.text.isEmpty { small("speaker.wave.2.fill", "SAY AGAIN", id: "say-again") { Bubble.readAgain(item) } }
                         small("photo", "PICTURE", id: "picture") { Chat.shared.askPicture(about: item.text) }
                     }
                 }
@@ -281,7 +307,7 @@ struct Bubble: View {
         }
         .contextMenu {
             Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.text, forType: .string) }
-            if !me { Button("Say Again") { Voice.sayAgain(item.text) } }
+            if !me { Button("Say Again") { Bubble.readAgain(item) } }
         }
     }
 }
@@ -346,11 +372,14 @@ final class ChatTextView: NSTextView {
     override func keyDown(with e: NSEvent) {
         if e.keyCode == 36 || e.keyCode == 76 {
             if e.modifierFlags.contains(.shift) { insertNewlineIgnoringFieldEditor(nil); return }
+            if hasMarkedText() { super.keyDown(with: e); return }               // v28: Return confirms a dead key / input method first
             let s = string; string = ""; didChangeText(); onSend(s); return
         }
         if e.keyCode == 53 { window?.makeFirstResponder(nil); return }
         super.keyDown(with: e)
     }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }     // v28: the first click into a background window types
     override func becomeFirstResponder() -> Bool { let ok = super.becomeFirstResponder(); if ok { Talk.shared.typingFocus = true }; return ok }
     override func resignFirstResponder() -> Bool { let ok = super.resignFirstResponder(); if ok { Talk.shared.typingFocus = false }; return ok }
 }
@@ -379,18 +408,19 @@ struct TypingBox: NSViewRepresentable {
         sv.documentView = tv; sv.hasVerticalScroller = true; sv.drawsBackground = false; sv.borderType = .noBorder
         return sv
     }
-    func updateNSView(_ sv: NSScrollView, context: Context) {
-        if let tv = sv.documentView as? NSTextView, text.isEmpty, !tv.string.isEmpty { tv.string = "" }
-    }
+    // v28: nothing here touches the text: v25 emptied the view whenever the binding was still empty, so words that came in
+    // without textDidChange (dictation, marked text) were wiped on the next redraw. Return empties it itself (ChatTextView).
+    func updateNSView(_ sv: NSScrollView, context: Context) {}
 }
 
 struct Composer: View {
     @ObservedObject var talk = Talk.shared
     @State private var text = ""
+    var height: CGFloat = 62
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             ZStack(alignment: .topLeading) {
-                TypingBox(text: $text).frame(height: 62)
+                TypingBox(text: $text).frame(height: height)
                 if text.isEmpty {
                     Text("Type a message, or just A, B, C").font(.system(size: 15)).foregroundStyle(Ink.dim)
                         .padding(.horizontal, 11).padding(.vertical, 7).allowsHitTesting(false)
@@ -413,6 +443,7 @@ struct ChatPanel: View {
     @ObservedObject var chat = Chat.shared
     @State private var confirm = false
     @State private var dropping = false
+    @AppStorage("composerHeight28") private var boxHeight: Double = 62        // v28: the divider above the box moves it
 
     func button(_ word: String, id: String, color: Color = Ink.grey, _ action: @escaping () -> Void) -> some View {
         Text(word).font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(color).word(word.capitalized, id: id, action)
@@ -420,7 +451,7 @@ struct ChatPanel: View {
 
     var head: some View {
         HStack(spacing: 12) {
-            Text("MESSENGER").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
+            Text("Messenger").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.dim)      // v28: proportional titles, no wide tracking
             Spacer()
             button("DECISIONS", id: "decisions", color: chat.showDecisions ? Ink.orange : Ink.grey) { chat.showDecisions.toggle(); chat.exportNote = "" }
             if !chat.items.isEmpty {
@@ -456,7 +487,7 @@ struct ChatPanel: View {
     var decisions: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("DECISIONS").font(.system(size: 18, weight: .black, design: .rounded))
+                Text("Decisions").font(.system(size: 18, weight: .semibold))
                 Spacer()
                 button("EXPORT AS MARKDOWN", id: "decisions-export", color: Ink.text) { chat.exportDecisions() }
                 button("CLOSE", id: "decisions-close") { chat.showDecisions = false }
@@ -509,8 +540,8 @@ struct ChatPanel: View {
                     }
                     return true
                 }
-            Hairline()
-            Composer()
+            SplitHandle(axis: .vertical, value: $boxHeight, range: 40...320, sign: -1, id: "divider-box")   // v28: drag up = taller box
+            Composer(height: CGFloat(boxHeight))
         }
         .overlay {
             if let p = chat.enlarged, let img = Pictures.image(p) {
