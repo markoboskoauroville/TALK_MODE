@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 31
+let VERSION = 32
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -547,12 +547,11 @@ struct Root: View {
 }
 
 // ---------------------------------------------------------------- the app
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     static let shared = App()
     /// --preview <state> --shot <file.png> [--size WxH]: the window drawn off screen into a picture, then the app quits
     static let shot: String? = CommandLine.arguments.firstIndex(of: "--shot").flatMap { $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil }
     var window: NSWindow?
-    private var status: NSStatusItem?
     private var activity: NSObjectProtocol?
     private var observer: Any?
     private var spaceMonitor: Any?
@@ -566,7 +565,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
         NSApp.appearance = NSAppearance(named: .darkAqua)
         mainMenu()
-        if App.shot == nil { makeStatusItem() }
+        // v32 (Marko, 14.12.2026: "Please remove icon from the menu bar for the talk mode ... it should simply be removed."):
+        // no NSStatusItem at all; its menu lives in the Talk menu of the main menu. The old position key is forgotten.
+        UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position TalkModeBar")
+        UserDefaults.standard.removeObject(forKey: "NSStatusItem Visible TalkModeBar")
         makeWindow()
         if let i = CommandLine.arguments.firstIndex(of: "--preview") {      // the window alone, for a screenshot: no ears, no sessions
             let a = CommandLine.arguments
@@ -598,7 +600,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             Talk.shared.spacePressed()
             return nil
         }
-        observer = Talk.shared.objectWillChange.sink { [weak self] in DispatchQueue.main.async { self?.refreshStatusItem() } }
         Updater.checkAtStart()
     }
 
@@ -673,67 +674,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }   // ✕ closes the window, listening goes on
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { showWindow(); return true }
 
-    // ------------------------------------------------------------ the menu bar item
-    private let band = StatusBand(frame: .zero)
-    private func makeStatusItem() {
-        // v16: always present, next to Voice to Text's display: autosaveName + a preferred position right beside its slot (0)
-        let key = "NSStatusItem Preferred Position TalkModeBar"
-        if UserDefaults.standard.object(forKey: key) == nil { UserDefaults.standard.set(1, forKey: key) }
-        let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        s.autosaveName = "TalkModeBar"
-        let m = NSMenu(); m.delegate = self
-        s.menu = m
-        s.button?.setAccessibilityLabel("Talk Mode (Mantra) status")
-        s.button?.addSubview(band)
-        status = s
-        HoverCard.attach(to: s) { [weak self] in self?.hoverContent() ?? HoverCard.Content(name: "Talk Mode (Mantra)", what: "", state: "") }
-        refreshStatusItem()
-    }
-
-    /// the hover card (kit menubar-hover): what it is, the state, what it is doing now
-    func hoverContent() -> HoverCard.Content {
-        let t = Talk.shared
-        var lines = ["Auto send: " + (t.autoSend ? "ON, a take is sent" : "OFF, typed only")]
-        let live = SystemAudioLive.shared
-        lines.append("Microphone: " + (live.input?.name ?? "none") + (live.inputWarning.isEmpty ? "" : " · " + live.inputWarning))
-        lines.append("Speaker: " + (live.output?.name ?? "none"))
-        return HoverCard.Content(name: "Talk Mode (Mantra)", what: "Talk to a Claude session by voice",
-                                 state: t.state.word, stateColor: Ink.ns(t.state), lines: lines)
-    }
-
-    /// the one-word state with the live VU meter, the same words and colours as the window
-    func refreshStatusItem() {
-        let t = Talk.shared
-        band.word = t.state.word
-        band.wordColor = Ink.ns(t.state)
-        band.meterDB = t.state == .manual ? t.levelDB : nil
-        guard let s = status, let button = s.button else { return }
-        let w = band.wantedWidth
-        if abs(s.length - (w + 6)) > 0.5 { s.length = w + 6 }
-        let h = max(18, button.bounds.height - 4)
-        band.frame = NSRect(x: 3, y: (button.bounds.height - h) / 2, width: w, height: h)
-        button.toolTip = t.state.hint
-    }
-
-    func menuNeedsUpdate(_ m: NSMenu) {
-        let t = Talk.shared
+    // ------------------------------------------------------------ v32: the Talk menu (what the menu bar item had)
+    func menuNeedsUpdate(_ m: NSMenu) {            // only the "Talk To" submenu has this delegate
         m.removeAllItems()
-        m.addItem(withTitle: t.state.word, action: nil, keyEquivalent: "")
-        m.addItem(.separator())
-        let rec = NSMenuItem(title: t.manual ? Typing.stopWord(submit: t.autoSend).capitalized : "Record (Space in the window)", action: #selector(menuSpace), keyEquivalent: "")
-        rec.target = self; m.addItem(rec)
-        let cancel = NSMenuItem(title: "Cancel (Esc)", action: t.cancellable ? #selector(menuCancel) : nil, keyEquivalent: "")
-        cancel.target = self; m.addItem(cancel)
-        let eng = NSMenuItem(title: "Settings…", action: #selector(menuEngines), keyEquivalent: ""); eng.target = self; m.addItem(eng)
-        let again = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: ""); again.target = self; m.addItem(again)
-        m.addItem(.separator())
-        let ses = NSMenuItem(title: "Talk To", action: nil, keyEquivalent: "")
-        ses.submenu = sessionsMenu(); m.addItem(ses)
-        m.addItem(withTitle: "Language: " + (t.lang == "auto" ? "Auto" : t.lang.uppercased()) + " (set in Voice to Text)", action: nil, keyEquivalent: "")
-        m.addItem(.separator())
-        let show = NSMenuItem(title: "Show Window", action: #selector(menuShow), keyEquivalent: ""); show.target = self; m.addItem(show)
-        m.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        t.refreshSessions()
+        for i in sessionsMenu().items { i.menu?.removeItem(i); m.addItem(i) }
+        Talk.shared.refreshSessions()
+    }
+
+    func validateMenuItem(_ i: NSMenuItem) -> Bool {
+        let t = Talk.shared
+        if i.action == #selector(menuSpace) { i.title = t.manual ? Typing.stopWord(submit: t.autoSend).capitalized : "Record (Space in the window)" }
+        if i.action == #selector(menuCancel) { return t.cancellable }
+        return true
     }
 
     @objc func menuSpace() { Talk.shared.spacePressed() }
@@ -772,8 +724,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         appMenu.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; m.addItem(appItem)
         let talkItem = NSMenuItem(), talkMenu = NSMenu(title: "Talk")
+        talkMenu.autoenablesItems = true
+        let rec = NSMenuItem(title: "Record (Space in the window)", action: #selector(menuSpace), keyEquivalent: ""); rec.target = self; talkMenu.addItem(rec)
+        let cancel = NSMenuItem(title: "Cancel (Esc)", action: #selector(menuCancel), keyEquivalent: ""); cancel.target = self; talkMenu.addItem(cancel)
         let r = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: "r")
         r.target = self; talkMenu.addItem(r)
+        talkMenu.addItem(.separator())
+        let ses = NSMenuItem(title: "Talk To", action: nil, keyEquivalent: ""), sm = NSMenu(title: "Talk To"); sm.delegate = self
+        ses.submenu = sm; talkMenu.addItem(ses)
+        let eng = NSMenuItem(title: "Settings…", action: #selector(menuEngines), keyEquivalent: ","); eng.target = self; talkMenu.addItem(eng)
+        let show = NSMenuItem(title: "Show Window", action: #selector(menuShow), keyEquivalent: "0"); show.target = self; talkMenu.addItem(show)
+        talkMenu.addItem(.separator())
         // v29: the chat's text size (Marko, 14.12.2026: "Plus is enlarging the font in the chat stream, and minus is reducing")
         let big = NSMenuItem(title: "Bigger Chat Text", action: #selector(menuBigger), keyEquivalent: "+"); big.target = self; talkMenu.addItem(big)
         let big2 = NSMenuItem(title: "Bigger Chat Text", action: #selector(menuBigger), keyEquivalent: "="); big2.target = self
