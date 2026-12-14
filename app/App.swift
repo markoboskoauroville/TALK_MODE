@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 28
+let VERSION = 29
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -18,17 +18,19 @@ enum Ink {
     }
     // v26 WARM (Marko, 14.12.2026: "make everything in orange color, not blue. I want warm palettes to relax my eyes"): warm
     // off-white on warm dark grey, orange and amber accents, no blue; green and red only for good and bad states
-    static let ground = hex(0x000000)       // pure black, the Workers (Mantra) look
-    static let card = hex(0x1C1815)         // very dark warm grey: cards and bubbles, a hairline border
-    static let line = hex(0x3A312A)
-    static let text = hex(0xF3E9DC)
-    static let dim = hex(0xA8988A)
+    // v29 COPPER (Marko, 14.12.2026: "From now on, Copper is our design language"; MANTRA_MANIFEST modules/copper-design-language.md):
+    // charcoal ground, dark panels, copper accent, off-white text, light grey labels, red only for errors and the recording
+    static let ground = hex(0x151517)       // charcoal (--bg)
+    static let card = hex(0x252528)         // panels, cards and bubbles (--panel), a hairline border
+    static let line = hex(0x3A3A3F)
+    static let text = hex(0xECE8E4)
+    static let dim = hex(0x9A9CA0)
     static let green = hex(0x33D17A)
-    static let grey = hex(0x8F8174)
-    static let amber = hex(0xF5B041)
-    static let red = hex(0xFF5A4F)
-    static let violet = hex(0xFFC98B)      // THINKING: a light apricot (was violet before v26; the name stays for the code)
-    static let orange = hex(0xFF8A3D)
+    static let grey = hex(0x8A8C90)
+    static let amber = hex(0xF2C0A2)        // copper light (--accent-2)
+    static let red = hex(0xFF4A3A)
+    static let violet = hex(0xF2C0A2)      // THINKING: copper light (was violet before v26; the name stays for the code)
+    static let orange = hex(0xE8A07A)      // COPPER, the accent (the name stays for the code)
 
     /// v20: the same colours as plain sRGB NSColors for AppKit drawing (the menu bar band): an NSColor made from a SwiftUI Color
     /// was in the attributes when Talk Mode crashed in StatusBand.draw (24.11.2026, NSInvalidArgumentException, nil in the copy)
@@ -37,11 +39,11 @@ enum Ink {
     }
     static func ns(_ s: TalkState) -> NSColor {
         switch s {
-        case .manual: return nsHex(0xFF5A4F)
-        case .sending, .waiting: return nsHex(0xFFC98B)
-        case .replying: return nsHex(0xFF8A3D)
-        case .ready: return nsHex(0x8F8174)
-        case .noMic, .noTarget: return nsHex(0xF5B041)
+        case .manual: return nsHex(0xFF4A3A)
+        case .sending, .waiting: return nsHex(0xF2C0A2)
+        case .replying: return nsHex(0xE8A07A)
+        case .ready: return nsHex(0x8A8C90)
+        case .noMic, .noTarget: return nsHex(0xF2C0A2)
         }
     }
 
@@ -759,6 +761,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     @objc func menuScan() { Talk.shared.refreshSessions() }
     @objc func menuRepeat() { Talk.shared.repeatLast() }
     @objc func menuShow() { showWindow() }
+    @objc func menuBigger() { ChatScale.step(+1) }
+    @objc func menuSmaller() { ChatScale.step(-1) }
     @objc func menuSession(_ i: NSMenuItem) {
         if let id = i.representedObject as? String, let s = Talk.shared.folders.flatMap(\.sessions).first(where: { $0.id == id }) { Talk.shared.choose(s) }
     }
@@ -770,6 +774,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         let talkItem = NSMenuItem(), talkMenu = NSMenu(title: "Talk")
         let r = NSMenuItem(title: "Say the Last Answer Again", action: #selector(menuRepeat), keyEquivalent: "r")
         r.target = self; talkMenu.addItem(r)
+        // v29: the chat's text size (Marko, 14.12.2026: "Plus is enlarging the font in the chat stream, and minus is reducing")
+        let big = NSMenuItem(title: "Bigger Chat Text", action: #selector(menuBigger), keyEquivalent: "+"); big.target = self; talkMenu.addItem(big)
+        let big2 = NSMenuItem(title: "Bigger Chat Text", action: #selector(menuBigger), keyEquivalent: "="); big2.target = self
+        big2.isAlternate = false; big2.isHidden = true; big2.allowsKeyEquivalentWhenHidden = true; talkMenu.addItem(big2)
+        let small = NSMenuItem(title: "Smaller Chat Text", action: #selector(menuSmaller), keyEquivalent: "-"); small.target = self; talkMenu.addItem(small)
         talkItem.submenu = talkMenu; m.addItem(talkItem)
         // v28: THE CAUSE of "I cannot type in a box ... I cannot talk with Speechify to that box": there was no Edit menu, and an
         // NSTextView gets ⌘V ⌘C ⌘X ⌘A ⌘Z only through the main menu's key equivalents. Speechify's dictation pastes (⌘V), so

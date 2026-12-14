@@ -238,6 +238,7 @@ struct PictureView: View {
 struct Bubble: View {
     let item: ChatItem
     @ObservedObject var reader = Reader.shared
+    @AppStorage(ChatScale.key) private var scale: Double = 1.0          // v29: − / + under the box
     static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
     static let day: DateFormatter = { let f = DateFormatter(); f.dateFormat = "d MMM HH:mm"; return f }()
     static func when(_ d: Date) -> String { Calendar.current.isDateInToday(d) ? clock.string(from: d) : day.string(from: d) }
@@ -264,10 +265,10 @@ struct Bubble: View {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text("drawing…").foregroundStyle(Ink.dim) }
             } else if !item.text.isEmpty {
                 if reader.playingID == item.id, let m = item.marks, !m.isEmpty {        // v28: lit like MA Reader Web while read
-                    ReadingText(text: item.text, marks: m, time: reader.time, size: 15, base: Ink.text)
+                    ReadingText(text: item.text, marks: m, time: reader.time, size: 15 * scale, base: Ink.text)
                         .accessibilityIdentifier("reading")
                 } else {
-                    Text(item.text).font(.system(size: 15)).foregroundStyle(Ink.text)
+                    Text(item.text).font(.system(size: 15 * scale)).foregroundStyle(Ink.text)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -316,6 +317,7 @@ struct Bubble: View {
 struct AskCard: View {
     let item: ChatItem
     @ObservedObject var chat = Chat.shared
+    @AppStorage(ChatScale.key) private var scale: Double = 1.0          // v29
 
     var body: some View {
         if item.chosen != nil {
@@ -334,12 +336,12 @@ struct AskCard: View {
                     Spacer()
                     Text(Bubble.when(item.time)).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
                 }
-                Text(item.text).font(.system(size: 17, weight: .semibold)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
+                Text(item.text).font(.system(size: 17 * scale, weight: .semibold)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
                 ForEach(Array((item.options ?? []).enumerated()), id: \.offset) { k, o in
                     HStack(alignment: .top, spacing: 10) {
                         Text(ChatItem.letters[k]).font(.system(size: 15, weight: .black, design: .rounded)).foregroundStyle(Ink.ground)
                             .frame(width: 26, height: 26).background(Circle().fill(Ink.orange))
-                        Text(o).font(.system(size: 15)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
+                        Text(o).font(.system(size: 15 * scale)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
                     .padding(.vertical, 5).padding(.horizontal, 6)
@@ -395,9 +397,9 @@ struct TypingBox: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let sv = NSScrollView(), tv = ChatTextView()
         tv.isRichText = false; tv.allowsUndo = true
-        tv.font = .systemFont(ofSize: 15); tv.textColor = NSColor(srgbRed: 0xF3 / 255, green: 0xE9 / 255, blue: 0xDC / 255, alpha: 1)
-        tv.insertionPointColor = NSColor(srgbRed: 1, green: 0x8A / 255, blue: 0x3D / 255, alpha: 1)
-        tv.selectedTextAttributes = [.backgroundColor: NSColor(srgbRed: 1, green: 0x8A / 255, blue: 0x3D / 255, alpha: 0.35)]   // v26: no blue selection
+        tv.font = .systemFont(ofSize: 15); tv.textColor = Ink.nsHex(0xECE8E4)                      // v29 COPPER
+        tv.insertionPointColor = Ink.nsHex(0xE8A07A)
+        tv.selectedTextAttributes = [.backgroundColor: Ink.nsHex(0xE8A07A).withAlphaComponent(0.35)]   // v26: no blue selection
         tv.drawsBackground = false; tv.textContainerInset = NSSize(width: 6, height: 7)
         tv.isAutomaticQuoteSubstitutionEnabled = false; tv.isAutomaticDashSubstitutionEnabled = false
         tv.autoresizingMask = [.width]; tv.isVerticallyResizable = true
@@ -428,13 +430,49 @@ struct Composer: View {
             }
             .background(RoundedRectangle(cornerRadius: 10).fill(Ink.card))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.typingFocus ? Ink.orange.opacity(0.85) : Ink.line, lineWidth: 1))
-            Text(talk.typingFocus ? "RETURN sends  ·  SHIFT+RETURN new line  ·  ESC leaves the box, then SPACE records"
-                                  : "SPACE records  ·  click the box to type  ·  drop a picture on the conversation to send it")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("typing-rule")
+            HStack(alignment: .center, spacing: 10) {
+                Text(talk.typingFocus ? "RETURN sends  ·  SHIFT+RETURN new line  ·  ESC leaves the box, then SPACE records"
+                                      : "SPACE records  ·  click the box to type  ·  drop a picture on the conversation to send it")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("typing-rule")
+                Spacer(minLength: 4)
+                ScaleButtons()                                   // v29: the chat's text size, after the guide
+            }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
+    }
+}
+
+/// v29 (Marko, 14.12.2026: "After that guide, put plus and minus. Plus is enlarging the font in the chat stream, and minus is
+/// reducing."): 70 % to 250 % in steps of 10 %, kept between launches; ⌘+ and ⌘− do the same (the Talk menu)
+enum ChatScale {
+    static let key = "chatScale29"
+    static let range = 0.7...2.5
+    static var value: Double { let v = UserDefaults.standard.double(forKey: key); return v == 0 ? 1 : v }
+    static func step(_ d: Int) {
+        let v = (value * 10).rounded() / 10 + Double(d) * 0.1
+        UserDefaults.standard.set(min(range.upperBound, max(range.lowerBound, (v * 10).rounded() / 10)), forKey: key)
+    }
+}
+
+struct ScaleButtons: View {
+    @AppStorage(ChatScale.key) private var scale: Double = 1.0
+    func key(_ s: String, id: String, label: String, enabled: Bool, _ d: Int) -> some View {
+        Text(s).font(.system(size: 15, weight: .semibold)).foregroundStyle(enabled ? Ink.orange : Ink.grey.opacity(0.5))
+            .frame(width: 26, height: 22)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Ink.card))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(enabled ? Ink.orange.opacity(0.55) : Ink.line, lineWidth: 1))
+            .word(label, id: id, value: String(format: "%.0f %%", scale * 100)) { ChatScale.step(d) }
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            key("−", id: "chat-smaller", label: "Smaller chat text", enabled: scale > ChatScale.range.lowerBound + 0.001, -1)
+            Text(String(format: "%.0f%%", scale * 100)).font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
+                .frame(minWidth: 34)
+            key("+", id: "chat-bigger", label: "Bigger chat text", enabled: scale < ChatScale.range.upperBound - 0.001, +1)
+        }
+        .help("Chat text size  ·  ⌘+ bigger  ·  ⌘− smaller")
     }
 }
 
@@ -521,6 +559,10 @@ struct ChatPanel: View {
                         .onAppear { if let l = chat.items.last { proxy.scrollTo(l.id, anchor: .bottom) } }
                         .onChange(of: chat.items) { _ in
                             if let l = chat.items.last { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(l.id, anchor: .bottom) } }
+                        }
+                        // v29: the bubble being read comes into view (v28 left it half under the box)
+                        .onReceive(Reader.shared.$playingID) { id in
+                            if let id { DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(id, anchor: .bottom) } } }
                         }
                 }
             }
