@@ -430,14 +430,14 @@ struct Composer: View {
             }
             .background(RoundedRectangle(cornerRadius: 10).fill(Ink.card))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.typingFocus ? Ink.orange.opacity(0.85) : Ink.line, lineWidth: 1))
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(talk.typingFocus ? "RETURN sends  ·  SHIFT+RETURN new line  ·  ESC leaves the box, then SPACE records"
                                       : "SPACE records  ·  click the box to type  ·  drop a picture on the conversation to send it")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("typing-rule")
-                Spacer(minLength: 4)
-                ScaleButtons()                                   // v29: the chat's text size, after the guide
+                ScaleButtons()                                   // v30: "+" "−" right after the guide, plain text
+                Spacer(minLength: 0)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -456,21 +456,28 @@ enum ChatScale {
     }
 }
 
-struct ScaleButtons: View {
-    @AppStorage(ChatScale.key) private var scale: Double = 1.0
-    func key(_ s: String, id: String, label: String, enabled: Bool, _ d: Int) -> some View {
-        Text(s).font(.system(size: 15, weight: .semibold)).foregroundStyle(enabled ? Ink.orange : Ink.grey.opacity(0.5))
-            .frame(width: 26, height: 22)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Ink.card))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(enabled ? Ink.orange.opacity(0.55) : Ink.line, lineWidth: 1))
-            .word(label, id: id, value: String(format: "%.0f %%", scale * 100)) { ChatScale.step(d) }
+/// v30 (Marko, 14.12.2026: "plus and minus should be just font plus and minus, without looking like buttons, like a text ...
+/// I don't have percentage in between"): two characters in the guide's own font, size and colour; copper under the pointer
+struct ScaleKey: View {
+    let s: String, label: String, id: String, d: Int
+    @State private var hover = false
+    var body: some View {
+        Text(s).font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(hover ? Ink.orange : Ink.dim)
+            .padding(.horizontal, 3)                                   // a slightly bigger target, nothing drawn
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+            .onTapGesture { ChatScale.step(d) }
+            .axButton(label, id: id, value: String(format: "%.0f %%", ChatScale.value * 100)) { ChatScale.step(d) }
     }
+}
+
+struct ScaleButtons: View {
+    @AppStorage(ChatScale.key) private var scale: Double = 1.0          // redraws the value read by Accessibility
     var body: some View {
         HStack(spacing: 6) {
-            key("−", id: "chat-smaller", label: "Smaller chat text", enabled: scale > ChatScale.range.lowerBound + 0.001, -1)
-            Text(String(format: "%.0f%%", scale * 100)).font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
-                .frame(minWidth: 34)
-            key("+", id: "chat-bigger", label: "Bigger chat text", enabled: scale < ChatScale.range.upperBound - 0.001, +1)
+            ScaleKey(s: "+", label: "Bigger chat text", id: "chat-bigger", d: +1)
+            ScaleKey(s: "−", label: "Smaller chat text", id: "chat-smaller", d: -1)
         }
         .help("Chat text size  ·  ⌘+ bigger  ·  ⌘− smaller")
     }
