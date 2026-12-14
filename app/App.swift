@@ -9,23 +9,26 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 25
+let VERSION = 26
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
     static func hex(_ v: UInt32) -> Color {
         Color(red: Double((v >> 16) & 255) / 255, green: Double((v >> 8) & 255) / 255, blue: Double(v & 255) / 255)
     }
-    static let ground = hex(0x0B0B0D)
-    static let line = hex(0x2E2E33)
-    static let text = hex(0xECECEC)
-    static let dim = hex(0x8E8E96)
+    // v26 WARM (Marko, 14.12.2026: "make everything in orange color, not blue. I want warm palettes to relax my eyes"): warm
+    // off-white on warm dark grey, orange and amber accents, no blue; green and red only for good and bad states
+    static let ground = hex(0x000000)       // pure black, the Workers (Mantra) look
+    static let card = hex(0x1C1815)         // very dark warm grey: cards and bubbles, a hairline border
+    static let line = hex(0x3A312A)
+    static let text = hex(0xF3E9DC)
+    static let dim = hex(0xA8988A)
     static let green = hex(0x33D17A)
-    static let grey = hex(0x7A8087)
-    static let amber = hex(0xF0A030)
+    static let grey = hex(0x8F8174)
+    static let amber = hex(0xF5B041)
     static let red = hex(0xFF5A4F)
-    static let violet = hex(0x9B8CFF)
-    static let orange = hex(0xE8743B)
+    static let violet = hex(0xFFC98B)      // THINKING: a light apricot (was violet before v26; the name stays for the code)
+    static let orange = hex(0xFF8A3D)
 
     /// v20: the same colours as plain sRGB NSColors for AppKit drawing (the menu bar band): an NSColor made from a SwiftUI Color
     /// was in the attributes when Talk Mode crashed in StatusBand.draw (24.11.2026, NSInvalidArgumentException, nil in the copy)
@@ -35,10 +38,10 @@ enum Ink {
     static func ns(_ s: TalkState) -> NSColor {
         switch s {
         case .manual: return nsHex(0xFF5A4F)
-        case .sending, .waiting: return nsHex(0x9B8CFF)
-        case .replying: return nsHex(0xE8743B)
-        case .ready: return nsHex(0x7A8087)
-        case .noMic, .noTarget: return nsHex(0xF0A030)
+        case .sending, .waiting: return nsHex(0xFFC98B)
+        case .replying: return nsHex(0xFF8A3D)
+        case .ready: return nsHex(0x8F8174)
+        case .noMic, .noTarget: return nsHex(0xF5B041)
         }
     }
 
@@ -60,8 +63,8 @@ struct PressHover: ViewModifier {
         let on = hot && enabled
         content
             .padding(.horizontal, 6).padding(.vertical, 3)
-            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(on ? 0.12 : 0)))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(on ? 0.55 : 0), lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 5).fill(Ink.text.opacity(on ? 0.12 : 0)))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Ink.text.opacity(on ? 0.55 : 0), lineWidth: 1))
             .animation(.easeOut(duration: 0.12), value: on)
             .onHover { inside in hot = inside
                 if enabled { if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } } }
@@ -116,7 +119,7 @@ struct OnOff: View {
     let caption: String
     let id: String
     @Binding var isOn: Bool
-    var tint: Color = Ink.green
+    var tint: Color = Ink.orange          // v26 warm
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             Toggle(title, isOn: $isOn)
@@ -155,7 +158,7 @@ struct MicLevel: View {
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.15))
+                RoundedRectangle(cornerRadius: 2).fill(Ink.text.opacity(0.15))
                 if live.levelActive, live.levelDB > -60 {
                     let d = live.levelDB
                     RoundedRectangle(cornerRadius: 2).fill(d > -3 ? Color.red : d > -12 ? Color.orange : Ink.green)
@@ -190,7 +193,7 @@ struct TopRow: View {
                     .frame(width: 22, height: 22)
                     .word("Close window", id: "close") { App.shared.window?.performClose(nil) }
                 Image(systemName: "gearshape.fill").font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(talk.settingsOpen ? Ink.green : Ink.text)
+                    .foregroundStyle(talk.settingsOpen ? Ink.orange : Ink.text)
                     .frame(width: 26, height: 26)
                     .word("Settings", id: "settings", value: talk.settingsOpen ? "open" : "closed") { talk.toggleSettings() }
             }
@@ -218,8 +221,8 @@ struct SessionPicker: View {
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 18).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(hot ? 0.12 : 0.05)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.target == nil ? Ink.amber : Color.white.opacity(hot ? 0.55 : 0.25), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10).fill(Ink.text.opacity(hot ? 0.12 : 0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.target == nil ? Ink.amber : Ink.text.opacity(hot ? 0.55 : 0.25), lineWidth: 1))
         .contentShape(Rectangle())
         .onHover { inside in hot = inside; if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
         .onTapGesture { App.shared.popSessions() }
@@ -374,13 +377,13 @@ struct SettingsPanel: View {
 
     func row(_ d: SystemAudio.Device, chosen: Bool, input: Bool) -> some View {
         HStack(spacing: 10) {
-            Text(chosen ? "●" : "○").foregroundStyle(chosen ? Ink.green : Ink.dim)
+            Text(chosen ? "●" : "○").foregroundStyle(chosen ? Ink.orange : Ink.dim)
             Text(d.name).fontWeight(chosen ? .bold : .regular).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .font(.system(size: 15))
         .padding(.horizontal, 10).padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 7).fill(chosen ? Ink.green.opacity(0.12) : Color.clear))
+        .background(RoundedRectangle(cornerRadius: 7).fill(chosen ? Ink.orange.opacity(0.12) : Color.clear))
         .contentShape(Rectangle())
         .onTapGesture { keeper.pick(d, input: input) }
         .axButton(d.name, id: (input ? "mic-" : "speaker-") + d.uid, value: chosen ? "chosen" : "") { keeper.pick(d, input: input) }
@@ -464,6 +467,7 @@ struct Root: View {
         }
         .background(Ink.ground)
         .foregroundStyle(Ink.text)
+        .tint(Ink.orange)                    // v26: no system blue anywhere (switches, spinners, focus)
     }
 
     /// the big word, its hint and the take's button
@@ -614,7 +618,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         w.collectionBehavior.insert(.fullScreenPrimary)
         w.isReleasedWhenClosed = false
         w.isRestorable = false
-        w.backgroundColor = NSColor(red: 0.043, green: 0.043, blue: 0.051, alpha: 1)
+        w.backgroundColor = .black     // v26 warm
         w.contentMinSize = NSSize(width: 380, height: 560)     // v25: the chat needs room under the state
         let host = NSHostingView(rootView: Root())
         host.sizingOptions = []            // v13: the content never dictates the window's size or minimum (it jumped and would not shrink)

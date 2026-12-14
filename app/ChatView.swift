@@ -251,8 +251,8 @@ struct Bubble: View {
             }
         }
         .padding(.horizontal, 13).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 13).fill(me ? Ink.green.opacity(0.13) : Color.white.opacity(0.06)))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(me ? Ink.green.opacity(0.45) : Ink.orange.opacity(0.55), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 13).fill(me ? Ink.amber.opacity(0.13) : Ink.card))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(me ? Ink.amber.opacity(0.45) : Ink.line, lineWidth: 1))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(me ? "chat-marko" : "chat-claude")
         .accessibilityValue(item.text)
@@ -265,7 +265,7 @@ struct Bubble: View {
             VStack(alignment: me ? .trailing : .leading, spacing: 4) {
                 inner
                 HStack(spacing: 8) {
-                    Text(me ? "YOU" : "CLAUDE").foregroundStyle(me ? Ink.green : Ink.orange)
+                    Text(me ? "YOU" : "CLAUDE").foregroundStyle(me ? Ink.amber : Ink.orange)
                     Text(Bubble.when(item.time)).foregroundStyle(Ink.dim)
                     if me && !item.sent { Text("typed, not sent").foregroundStyle(Ink.amber) }
                     if !me && item.kind == "drawing" { small("xmark", "REMOVE", id: "drawing-remove") { Chat.shared.remove(item.id) } }
@@ -317,7 +317,7 @@ struct AskCard: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.vertical, 5).padding(.horizontal, 6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Ink.orange.opacity(0.07)))
                     .word("Answer " + ChatItem.letters[k], id: "answer-" + ChatItem.letters[k]) { chat.answer(item.id, k) }
                 }
                 HStack(spacing: 14) {
@@ -331,7 +331,7 @@ struct AskCard: View {
                 Text("Click a letter, or say or type just the letter.").font(.system(size: 11)).foregroundStyle(Ink.dim)
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 13).fill(Ink.orange.opacity(0.08)))
+            .background(RoundedRectangle(cornerRadius: 13).fill(Ink.card))
             .overlay(RoundedRectangle(cornerRadius: 13).stroke(Ink.orange.opacity(0.8), lineWidth: 1.5))
             .padding(.trailing, 30)
             .accessibilityIdentifier("ask-open")
@@ -366,7 +366,9 @@ struct TypingBox: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let sv = NSScrollView(), tv = ChatTextView()
         tv.isRichText = false; tv.allowsUndo = true
-        tv.font = .systemFont(ofSize: 15); tv.textColor = .white; tv.insertionPointColor = .white
+        tv.font = .systemFont(ofSize: 15); tv.textColor = NSColor(srgbRed: 0xF3 / 255, green: 0xE9 / 255, blue: 0xDC / 255, alpha: 1)
+        tv.insertionPointColor = NSColor(srgbRed: 1, green: 0x8A / 255, blue: 0x3D / 255, alpha: 1)
+        tv.selectedTextAttributes = [.backgroundColor: NSColor(srgbRed: 1, green: 0x8A / 255, blue: 0x3D / 255, alpha: 0.35)]   // v26: no blue selection
         tv.drawsBackground = false; tv.textContainerInset = NSSize(width: 6, height: 7)
         tv.isAutomaticQuoteSubstitutionEnabled = false; tv.isAutomaticDashSubstitutionEnabled = false
         tv.autoresizingMask = [.width]; tv.isVerticallyResizable = true
@@ -394,8 +396,8 @@ struct Composer: View {
                         .padding(.horizontal, 11).padding(.vertical, 7).allowsHitTesting(false)
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.typingFocus ? Ink.green.opacity(0.7) : Ink.line, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 10).fill(Ink.card))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(talk.typingFocus ? Ink.orange.opacity(0.85) : Ink.line, lineWidth: 1))
             Text(talk.typingFocus ? "RETURN sends  ·  SHIFT+RETURN new line  ·  ESC leaves the box, then SPACE records"
                                   : "SPACE records  ·  click the box to type  ·  drop a picture on the conversation to send it")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
@@ -420,7 +422,7 @@ struct ChatPanel: View {
         HStack(spacing: 12) {
             Text("MESSENGER").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
             Spacer()
-            button("DECISIONS", id: "decisions", color: chat.showDecisions ? Ink.green : Ink.grey) { chat.showDecisions.toggle(); chat.exportNote = "" }
+            button("DECISIONS", id: "decisions", color: chat.showDecisions ? Ink.orange : Ink.grey) { chat.showDecisions.toggle(); chat.exportNote = "" }
             if !chat.items.isEmpty {
                 button(confirm ? "CLEAR ALL? CLICK AGAIN" : "CLEAR", id: "chat-clear", color: confirm ? Ink.amber : Ink.grey) {
                     if confirm { chat.clear(); confirm = false }
@@ -459,7 +461,7 @@ struct ChatPanel: View {
                 button("EXPORT AS MARKDOWN", id: "decisions-export", color: Ink.text) { chat.exportDecisions() }
                 button("CLOSE", id: "decisions-close") { chat.showDecisions = false }
             }
-            if !chat.exportNote.isEmpty { Text(chat.exportNote).font(.system(size: 12)).foregroundStyle(Ink.green).fixedSize(horizontal: false, vertical: true) }
+            if !chat.exportNote.isEmpty { Text(chat.exportNote).font(.system(size: 12)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true) }
             let all = chat.decisions
             if all.isEmpty { Text("No question answered yet.").foregroundStyle(Ink.dim) }
             ForEach(all) { s in
@@ -498,7 +500,7 @@ struct ChatPanel: View {
         VStack(spacing: 0) {
             head
             list.frame(maxHeight: .infinity)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(dropping ? Ink.green : .clear, lineWidth: 2))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(dropping ? Ink.orange : .clear, lineWidth: 2))
                 .onDrop(of: [UTType.fileURL], isTargeted: $dropping) { providers in
                     for p in providers {
                         _ = p.loadObject(ofClass: URL.self) { u, _ in
