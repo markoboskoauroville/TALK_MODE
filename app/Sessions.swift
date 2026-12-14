@@ -23,6 +23,7 @@ struct Target: Hashable, Identifiable {
     let active: Date?
     let deliverable: Bool
     let reason: String
+    var sid: String = ""       // v25: the Claude Code session id (Mac sessions): its spoken replies are the chat's Claude bubbles
     var id: String { kind.rawValue + ":" + key }
 }
 
@@ -142,7 +143,7 @@ enum Roster {
             let folder = (c.cwd as NSString).lastPathComponent
             out.append(Target(kind: .mac, device: "MacBook Pro", key: tab.id, name: c.name.isEmpty ? tab.name : c.name,
                               detail: [folder, c.status].filter { !$0.isEmpty }.joined(separator: " · "),
-                              active: transcriptTime(c.sid) ?? tab.active, deliverable: true, reason: ""))
+                              active: transcriptTime(c.sid) ?? tab.active, deliverable: true, reason: "", sid: c.sid))
         }
         return DeviceFolder(name: "MacBook Pro", online: true, note: out.isEmpty ? "no Claude Code session in iTerm2" : "",
                             sessions: sortByActivity(out))

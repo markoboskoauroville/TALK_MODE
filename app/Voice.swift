@@ -33,11 +33,24 @@ enum Voice {
     }
 
     /// is the voice talking now (a reading that is on and not paused)
-    static func speaking() -> (on: Bool, reachable: Bool) {
-        guard let j = request("/speaking", timeout: 1) else { return (false, false) }
+    static func speaking() -> (on: Bool, reachable: Bool, sid: String, from: String) {
+        guard let j = request("/speaking", timeout: 1) else { return (false, false, "", "") }
         let on = (j["on"] as? Bool) ?? false
         let paused = (j["paused"] as? Bool) ?? false
-        return (on && !paused, true)
+        return (on && !paused, true, j["sid"] as? String ?? "", j["from"] as? String ?? "")    // v25: whose reading it is
+    }
+
+    /// v25: the readings since `since` (MANTRA_VOICE GET /speak/history), raw: ChatMatch.parse reads it
+    static func history(since: Int) -> Data? {
+        guard let url = URL(string: base + "/speak/history?since=\(since)") else { return nil }
+        let (d, code) = Wire.send(URLRequest(url: url, timeoutInterval: 2), timeout: 3, job: nil)
+        return code == 200 ? d : nil
+    }
+
+    /// v25: a Claude bubble's SAY AGAIN: that text once more, on his click (user: true, so it speaks even with the switch OFF;
+    /// remember: false, so it is not a new reply in the chat)
+    static func sayAgain(_ text: String) {
+        DispatchQueue.global().async { _ = post("/speak", ["text": text, "user": true, "remember": false, "from": "Talk Mode · say again"]) }
     }
 
     static func stop() { DispatchQueue.global().async { _ = post("/speak/stop") } }
@@ -68,6 +81,9 @@ final class Gate {
     var tail = 0.4
 
     var speaking: Bool { lock.lock(); defer { lock.unlock() }; return _speaking }
+    /// v25: the session id and name of the reading playing ("" when none)
+    private var _who = ("", "")
+    var who: (sid: String, from: String) { lock.lock(); defer { lock.unlock() }; return _who }
     var recording: Bool { lock.lock(); defer { lock.unlock() }; return _recording }
     var reachable: Bool { lock.lock(); defer { lock.unlock() }; return _reachable }
     /// closed: the samples are left out of the take
@@ -84,6 +100,7 @@ final class Gate {
         lock.lock()
         if _speaking && !s.on { _speakEnd = Date() }
         _speaking = s.on; _reachable = s.reachable; _recording = rec
+        _who = s.on ? (s.sid, s.from) : ("", "")
         lock.unlock()
     }
 

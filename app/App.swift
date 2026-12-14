@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 24
+let VERSION = 25
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {
@@ -35,7 +35,8 @@ enum Ink {
     static func ns(_ s: TalkState) -> NSColor {
         switch s {
         case .manual: return nsHex(0xFF5A4F)
-        case .sending: return nsHex(0x9B8CFF)
+        case .sending, .waiting: return nsHex(0x9B8CFF)
+        case .replying: return nsHex(0xE8743B)
         case .ready: return nsHex(0x7A8087)
         case .noMic, .noTarget: return nsHex(0xF0A030)
         }
@@ -44,7 +45,8 @@ enum Ink {
     static func of(_ s: TalkState) -> Color {
         switch s {
         case .manual: return red
-        case .sending: return violet
+        case .sending, .waiting: return violet
+        case .replying: return orange
         case .ready: return grey
         case .noMic, .noTarget: return amber
         }
@@ -450,58 +452,82 @@ struct Root: View {
     @ObservedObject var talk = Talk.shared
 
     var body: some View {
-        // v12: the whole window scrolls when the screen is too small for it; on every normal size nothing scrolls
         GeometryReader { win in
             if talk.settingsOpen {                         // the settings take the whole window under the title row
                 VStack(spacing: 0) { TopRow(); Hairline(); SettingsPanel(talk: talk) }
                     .frame(width: win.size.width, height: win.size.height, alignment: .top)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    content.frame(minHeight: win.size.height)
-                }
+                // v25: no outer scroll view any more: the chat scrolls by itself and fills what the window has
+                content(width: win.size.width, height: win.size.height)
+                    .frame(width: win.size.width, height: win.size.height, alignment: .top)
             }
         }
         .background(Ink.ground)
         .foregroundStyle(Ink.text)
     }
 
-    var content: some View {
-        VStack(spacing: 0) {
+    /// the big word, its hint and the take's button
+    var stateArea: some View {
+        GeometryReader { g in
+            let big = max(20, min(g.size.width / 7.5, g.size.height / 3.0, 150))
+            VStack(spacing: big * 0.18) {
+                Spacer(minLength: 0)
+                Text(talk.state.word)
+                    .font(.system(size: big, weight: .black, design: .rounded))
+                    .foregroundStyle(Ink.of(talk.state))
+                    .multilineTextAlignment(.center)
+                    .minimumScaleFactor(0.2).lineLimit(1)
+                    .accessibilityIdentifier("state")
+                Text(talk.state.hint)
+                    .font(.system(size: max(12, big * 0.13), weight: .medium)).foregroundStyle(Ink.dim)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("state-hint")
+                TakeButton(talk: talk, size: max(12, big * 0.2))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, g.size.width < 500 ? 10 : 24)
+            .frame(width: g.size.width, height: g.size.height)
+        }
+    }
+
+    var bottom: some View {
+        VStack(spacing: 8) {
+            OnOff(title: "AUTO SEND", caption: "on: typed and sent  ·  off: typed only, you press Return",
+                  id: "auto-send", isOn: Binding(get: { talk.shownAutoSend }, set: { talk.autoSend = $0 }))
+            ForEach([talk.note, talk.engineWarning].filter { !$0.isEmpty }, id: \.self) { n in
+                Text(n).font(.system(size: 13)).foregroundStyle(Ink.amber)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("note")
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
+    /// v25 (Marko, 14.12.2026: "There is just one left pane, and on the right pane ... something like a Messenger app"):
+    /// wide = Talk Mode compact on the left, the messenger on the right; narrow = the state above the messenger
+    func content(width: CGFloat, height: CGFloat) -> some View {
+        let wide = width >= 760
+        return VStack(spacing: 0) {
             TopRow()
-            SessionPicker(talk: talk)
             Hairline()
-            GeometryReader { g in
-                let big = max(20, min(g.size.width / 7.5, g.size.height / 3.4, 170))
-                VStack(spacing: big * 0.2) {
-                    Spacer(minLength: 0)
-                    Text(talk.state.word)
-                        .font(.system(size: big, weight: .black, design: .rounded))
-                        .foregroundStyle(Ink.of(talk.state))
-                        .multilineTextAlignment(.center)
-                        .minimumScaleFactor(0.2)
-                        .frame(maxHeight: max(40, g.size.height * 0.5))
-                        .accessibilityIdentifier("state")
-                    Text(talk.state.hint)
-                        .font(.system(size: max(12, big * 0.13), weight: .medium)).foregroundStyle(Ink.dim)
-                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("state-hint")
-                    TakeButton(talk: talk, size: max(12, big * 0.2))
-                    Spacer(minLength: 0)
+            if wide {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) { SessionPicker(talk: talk); Hairline(); stateArea; bottom }
+                        .frame(width: min(440, max(340, width * 0.34)))
+                        .contentShape(Rectangle())
+                        .onTapGesture { App.shared.window?.makeFirstResponder(nil) }      // a click beside the box: Space records again
+                    Rectangle().fill(Ink.line).frame(width: 1)
+                    ChatPanel()
                 }
-                .padding(.horizontal, g.size.width < 500 ? 10 : 28)
-                .frame(width: g.size.width, height: g.size.height)
+                .frame(maxHeight: .infinity)
+            } else {
+                SessionPicker(talk: talk)
+                stateArea.frame(height: max(150, min(height * 0.26, 260)))
+                    .contentShape(Rectangle()).onTapGesture { App.shared.window?.makeFirstResponder(nil) }
+                bottom
+                Hairline()
+                ChatPanel().frame(maxHeight: .infinity)
             }
-            .frame(minHeight: 190, maxHeight: .infinity)
-            VStack(spacing: 8) {
-                OnOff(title: "AUTO SEND", caption: "on: typed and sent  ·  off: typed only, you press Return",
-                      id: "auto-send", isOn: Binding(get: { talk.shownAutoSend }, set: { talk.autoSend = $0 }))
-                ForEach([talk.note, talk.engineWarning].filter { !$0.isEmpty }, id: \.self) { n in
-                    Text(n).font(.system(size: 13)).foregroundStyle(Ink.amber)
-                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("note")
-                }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 10)
             Hairline()
             StatusLine()
         }
@@ -589,7 +615,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         w.isReleasedWhenClosed = false
         w.isRestorable = false
         w.backgroundColor = NSColor(red: 0.043, green: 0.043, blue: 0.051, alpha: 1)
-        w.contentMinSize = NSSize(width: 360, height: 240)
+        w.contentMinSize = NSSize(width: 380, height: 560)     // v25: the chat needs room under the state
         let host = NSHostingView(rootView: Root())
         host.sizingOptions = []            // v13: the content never dictates the window's size or minimum (it jumped and would not shrink)
         w.contentView = host
@@ -604,6 +630,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             w.makeKeyAndOrderFront(nil)
         }
         DispatchQueue.main.async { self.enforceOneTitle(w) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { w.makeFirstResponder(nil) }   // v25: Space records until he clicks the typing box
     }
 
     func showWindow() {

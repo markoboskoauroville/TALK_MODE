@@ -1,4 +1,4 @@
-// The logic alone (app/Cancel.swift, Typing.swift, DeviceChoice.swift, EngineTruth.swift), run by the workflow before the build.
+// The logic alone (app/Cancel.swift, Typing.swift, DeviceChoice.swift, EngineTruth.swift, ChatLog.swift), run by the workflow before the build.
 import Foundation
 
 @main
@@ -81,7 +81,72 @@ enum CancelTests {
         check(EngineText.rank("groq_v3") < EngineText.rank("deepgram"), "best first")
     }
 
+    // ------------------------------------------------------------ v25: the chat
+    static func chat() {
+        func r(_ id: Int, _ t: Double, from: String = "", sid: String = "") -> Reading { Reading(id: id, time: t, text: "r\(id)", from: from, sid: sid) }
+        check(ChatMatch.belongs(r(1, 1, sid: "abc"), targetSid: "abc", targetName: "x"), "chat: the same session id belongs")
+        check(!ChatMatch.belongs(r(1, 1, from: "mac1_11-12 (waves plugins)", sid: "zzz"), targetSid: "abc", targetName: "mac1_11-12_(waves plugins)"), "chat: another id never, even with the same name")
+        check(ChatMatch.belongs(r(1, 1, from: "mac1_11-12 (waves plugins)"), targetSid: "abc", targetName: "mac1_11-12_(waves plugins)"), "chat: no id: the name decides, spacing ignored")
+        check(ChatMatch.belongs(r(1, 1, from: "mac1_11-12 (waves plugins)"), targetSid: "", targetName: "mac1_11-12"), "chat: a title without its topic")
+        check(!ChatMatch.belongs(r(1, 1, from: "Lessons (Plugin Desk)"), targetSid: "", targetName: "mac1_11-12"), "chat: another session's reading stays out")
+        check(!ChatMatch.belongs(r(1, 1, from: ""), targetSid: "", targetName: "mac1"), "chat: no name, no id: out")
+        let d = #"{"ok": true, "last": 7, "boot": 99, "items": [{"id": 6, "time": 10.5, "text": "Hello.", "from": "mac1", "sid": "abc"}, {"id": 7, "time": 11, "text": "Two."}]}"#.data(using: .utf8)!
+        let p = ChatMatch.parse(d)
+        check(p?.last == 7 && p?.boot == 99 && p?.items.count == 2 && p?.items[0].sid == "abc" && p?.items[1].from == "", "chat: the history answer is read")
+        check(ChatMatch.parse(Data("{}".utf8)) == nil, "chat: a wrong answer is nothing")
+        var c = HistoryCursor(seenTime: 10)
+        check(c.take(last: 3, boot: 5, items: [r(3, 12)]).isEmpty && c.since == 0, "chat: the first answer only learns the boot, then asks from 0")
+        let first = c.take(last: 3, boot: 5, items: [r(1, 5), r(2, 11), r(3, 12)])
+        check(first.map(\.id) == [2, 3] && c.last == 3, "chat: older than the start is never shown, the rest in order")
+        check(c.take(last: 3, boot: 5, items: [r(3, 12)]).isEmpty, "chat: a reading is shown once")
+        check(c.take(last: 4, boot: 5, items: [r(4, 13)]).map(\.id) == [4], "chat: the next one")
+        check(c.take(last: 1, boot: 6, items: [r(1, 14)]).isEmpty && c.since == 0, "chat: the voice restarted: asked again from 0")
+        check(c.take(last: 1, boot: 6, items: [r(1, 14)]).map(\.id) == [1] && c.last == 1, "chat: ids again from 1")
+        check(c.take(last: 1, boot: 6, items: [r(1, 14)]).isEmpty, "chat: and not twice")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("chat-\(UUID().uuidString).json")
+        let log = ChatLog(url: u)
+        log.append(ChatItem(id: "a", who: .marko, text: "Question?", time: Date(timeIntervalSince1970: 1_000_000), session: "s", sid: "abc"))
+        log.append(ChatItem(id: "b", who: .claude, text: "Answer.", time: Date(timeIntervalSince1970: 1_000_010), session: "s", sid: "abc"))
+        let again = ChatLog(url: u)
+        check(again.items.count == 2 && again.items[1].who == .claude && again.items[0].text == "Question?", "chat: kept in chat.json and read back")
+        again.clear()
+        check(ChatLog(url: u).items.isEmpty, "chat: Clear empties the file")
+        for i in 0..<(ChatLog.keep + 5) { again.append(ChatItem(id: "\(i)", who: .marko, text: "t", time: Date(), session: "", sid: "")) }
+        check(again.items.count == ChatLog.keep && again.items.first?.id == "5", "chat: the newest \(ChatLog.keep) are kept")
+        try? FileManager.default.removeItem(at: u)
+
+        // the messenger: letters, the inbox, the questionnaire
+        check(ChatMatch.letter("B", count: 3) == 1 && ChatMatch.letter("b.", count: 3) == 1 && ChatMatch.letter("Option C", count: 3) == 2, "ask: a letter answers")
+        check(ChatMatch.letter("Bee.", count: 2) == 1 && ChatMatch.letter("see", count: 3) == 2, "ask: a letter as the engine writes it")
+        check(ChatMatch.letter("D", count: 3) == nil && ChatMatch.letter("B is better because", count: 3) == nil && ChatMatch.letter("", count: 3) == nil, "ask: anything else is a message")
+        let ask = InboxMessage.parse(#"{"op":"ask","id":"q1","text":"Which desk?","options":["CQ","SQ","Avantis","dLive","X"],"series":"Mixing Desk","n":2,"of":7}"#.data(using: .utf8)!)
+        check(ask?.options.count == 4 && ask?.series == "Mixing Desk" && ask?.n == 2 && ask?.of == 7, "inbox: a question card, four answers at most")
+        check(InboxMessage.parse(#"{"op":"ask","id":"q","text":"?","options":["one"]}"#.data(using: .utf8)!) == nil, "inbox: a question needs two answers")
+        check(InboxMessage.parse(#"{"op":"image","id":"i","replace":"d1","image":"/tmp/x.png"}"#.data(using: .utf8)!)?.replace == "d1", "inbox: a picture replaces its drawing")
+        check(InboxMessage.parse(#"{"op":"rm","id":"x"}"#.data(using: .utf8)!) == nil && InboxMessage.parse(#"{"op":"say","id":"s"}"#.data(using: .utf8)!) == nil, "inbox: wrong messages are dropped")
+        let u2 = FileManager.default.temporaryDirectory.appendingPathComponent("chat-\(UUID().uuidString).json")
+        let m = ChatLog(url: u2), t0 = Date(timeIntervalSince1970: 2_000_000)
+        var said = ChatItem(id: "s1", who: .claude, text: "The mix is done.", time: t0, session: "s", sid: "")
+        said.source = "talkchat"; m.append(said)
+        check(m.alreadySaid("the mix is done", at: t0.addingTimeInterval(5)), "talkchat say: the spoken copy is not shown twice")
+        check(!m.alreadySaid("The mix is done.", at: t0.addingTimeInterval(3600)) && !m.alreadySaid("Another.", at: t0), "but other words are")
+        var q = ChatItem(id: "q1", who: .claude, text: "Which desk?", time: t0, session: "s", sid: "")
+        q.kind = "ask"; q.options = ["CQ", "SQ", "Avantis"]; q.series = "Mixing Desk"; q.n = 2; q.of = 7
+        m.append(q)
+        check(m.openQuestion?.id == "q1" && q.seriesLine == "Mixing Desk decisions · 2 of 7", "ask: the open question and its header")
+        check(m.update("q1") { $0.chosen = 1; $0.answered = t0 } && m.openQuestion == nil, "ask: answered, it closes")
+        check(m.items.last?.answerLine == "2. Which desk? → B: SQ", "ask: the answered card in one line")
+        check(m.decisions.count == 1 && m.decisions[0].series == "Mixing Desk", "decisions: by series")
+        let md = ChatLog.markdown(series: "Mixing Desk", m.decisions[0].items)
+        check(md.contains("# Mixing Desk") && md.contains("**B: SQ** (chosen)") && md.contains("2 of 7. Which desk?"), "decisions: Markdown")
+        check(ChatLog.fileName("A/B: desk") == "A-B- desk.md", "decisions: a safe file name")
+        let reread = ChatLog(url: u2)
+        check(reread.items.last?.chosen == 1 && reread.items.last?.options?.count == 3, "ask: the decision is kept in chat.json")
+        try? FileManager.default.removeItem(at: u2)
+    }
+
     static func main() {
+        chat()
         // what arms Escape
         check(!Pending().any, "idle: Escape is not ours")
         check(Pending(recording: true).any, "a take arms")

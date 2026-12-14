@@ -5,15 +5,17 @@ import AppKit
 import Foundation
 
 enum TalkState: Equatable {
-    case ready, manual, sending, noMic(String), noTarget
+    case ready, manual, sending, waiting, replying, noMic(String), noTarget
 
     /// ONE word each (MANTRA_MANIFEST modules/talk-states.md): READY (grey) = waiting for Space; RECORDING (red) = his voice is
-    /// being recorded; THINKING (violet) = being turned into text; faults NO MIC, NO SESSION.
+    /// being recorded; THINKING (violet) = being turned into text, then (v25) Claude works on it; REPLYING (orange) = the
+    /// session's answer is being spoken; faults NO MIC, NO SESSION.
     var word: String {
         switch self {
         case .ready: return "READY"
         case .manual: return "RECORDING"
-        case .sending: return "THINKING"
+        case .sending, .waiting: return "THINKING"
+        case .replying: return "REPLYING"
         case .noMic: return "NO MIC"
         case .noTarget: return "NO SESSION"
         }
@@ -25,6 +27,8 @@ enum TalkState: Equatable {
         case .ready: return "press Space to talk"
         case .manual: return "your voice is being recorded"
         case .sending: return "turning your voice into text"
+        case .waiting: return "sent · Claude is working on it · Space to add more"
+        case .replying: return "Claude is answering · Space to interrupt"
         case .noMic(let why): return why.isEmpty ? "no microphone to record with" : why
         case .noTarget: return "choose a session under the title"
         }
@@ -36,6 +40,8 @@ enum TalkState: Equatable {
         case .ready: return "Talk Mode is ready: press Space in its window to record, nothing is recorded until then."
         case .manual: return "You are recording with Talk Mode; press Space to finish, Escape to cancel."
         case .sending: return "I am turning your recording into text for the session."
+        case .waiting: return "Your words were sent; the session is working on its answer."
+        case .replying: return "The session is answering aloud; its words are in the chat."
         case .noMic(let why): return "I have no microphone to record with" + (why.isEmpty ? "." : ": " + why + ".")
         case .noTarget: return "No Claude Code session is chosen; pick one under the title."
         }
@@ -162,6 +168,7 @@ final class Talk: ObservableObject {
         refreshEngines()
         startEars("start")
         refreshSessions()
+        Chat.shared.start()                        // v25: the spoken replies become Claude's bubbles
         let tk = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.update(); self?.armEscape() }
         RunLoop.main.add(tk, forMode: .common); tick = tk         // common modes: Escape is released also while a menu is open
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.saveState() }      // v20: the live level in state.json
@@ -223,7 +230,7 @@ final class Talk: ObservableObject {
 
     func startManual() {
         guard !manual else { return }
-        manual = true; state = .manual; note = ""
+        manual = true; state = .manual; note = ""; waitingSince = nil
         if Gate.shared.speaking { Voice.stop() }
         work.async { self.manualBuf = []; self.manualOn = true }
         saveState()
@@ -316,6 +323,12 @@ final class Talk: ObservableObject {
         }
         NSLog("[Talk] heard: %@", text)
         if Phrase.isNoise(text) { finish(job); ignore(text, "known noise phrase"); return }
+        if Chat.shared.openQuestion != nil, job.commit() {        // v25: a take that is only "B" answers the open question card
+            finish(job)
+            if !manual { state = .ready }
+            if Chat.shared.answerByLetter(text) { return }
+            sendLine(text, source: "voice", submit: submit); return
+        }
         send(text, job: job, submit: submit)
     }
 
@@ -336,13 +349,17 @@ final class Talk: ObservableObject {
     private func send(_ text: String, job: Job, submit: Bool) {
         guard let t = target else { finish(job); state = .noTarget; note = "Choose the session under the title"; return }
         heard = text
-        if !manual { state = .ready }
         sendQ.async {
             Voice.seen()                                   // REPLAY starts from the answer to these words
             guard job.commit() else { return }             // cancelled before the words left: nothing is typed
             DispatchQueue.main.async { self.finish(job) }  // from here Escape is the other apps' again
             let (ok, why) = Deliver.send(text, to: t, submit: submit)
             DispatchQueue.main.async {
+                if ok { Chat.shared.add(.marko, text, target: t, sent: submit) }          // v25: his bubble, as typed
+                if !self.manual, self.state == .sending {                                   // v25: THINKING until Claude answers
+                    self.state = ok && submit ? .waiting : .ready
+                    self.waitingSince = ok && submit ? Date() : nil
+                }
                 if !ok {
                     self.note = why + ": choose the session again"
                     self.state = .noTarget
@@ -358,9 +375,53 @@ final class Talk: ObservableObject {
         }
     }
 
+    /// v25: the messenger's typing box has the focus: Space types there and does not record
+    @Published var typingFocus = false
+
+    /// v25: a small note in the window for a few seconds
+    func say(_ n: String) { note = n; clearNote(n, after: 5) }
+
+    /// v25: a typed line, an answer, a request from a card or a picture: into the chosen session the way a take goes, with Return
+    func sendLine(_ text: String, source: String, submit: Bool = true, bubble: Bool = true) {
+        guard let t = target else { state = .noTarget; note = "Choose the session under the title"; return }
+        sendQ.async {
+            Voice.seen()
+            let (ok, why) = Deliver.send(text, to: t, submit: submit)
+            DispatchQueue.main.async {
+                if ok {
+                    if bubble { Chat.shared.add(.marko, text, target: t, sent: submit, source: source) }
+                    if submit, !self.manual, [TalkState.ready, .waiting, .replying, .sending].contains(self.state) { self.state = .waiting; self.waitingSince = Date() }
+                } else {
+                    self.note = why + ": choose the session again"; self.state = .noTarget; self.refreshSessions()
+                }
+                self.saveState()
+            }
+        }
+    }
+
+    /// v25: when THINKING (after a send) began; THINKING gives up after 10 minutes without an answer
+    private var waitingSince: Date?
+
+    /// v25: the voice is speaking a reply of the session Talk Mode types into
+    var replyPlaying: Bool {
+        guard Gate.shared.speaking, let t = target else { return false }
+        let w = Gate.shared.who
+        return ChatMatch.belongs(Reading(id: 0, time: 0, text: "", from: w.from, sid: w.sid), targetSid: t.sid, targetName: t.name)
+    }
+
     private func update() {
         if !Gate.shared.reachable { Voice.startIfDown() }
         if manual { if state != .manual { state = .manual; saveState() }; return }
+        // v25: THINKING (sent) -> REPLYING while the session's answer is spoken -> READY
+        if state == .ready || state == .waiting || state == .replying {
+            if replyPlaying {
+                if state != .replying { state = .replying; waitingSince = nil; saveState() }
+            } else if state == .replying {
+                state = .ready; saveState()
+            } else if state == .waiting, let w = waitingSince, Date().timeIntervalSince(w) > 600 {
+                state = .ready; waitingSince = nil; saveState()
+            }
+        }
         if state == .noTarget, target != nil, note.isEmpty { state = .ready; saveState() }
     }
 
@@ -368,7 +429,8 @@ final class Talk: ObservableObject {
     /// nothing is sent or switched (screenshots only)
     func preview(_ what: String, autoSend show: Bool?) {
         if let show { previewAutoSend = show }
-        state = what == "manual" ? .manual : what == "sending" ? .sending : .ready
+        state = what == "manual" ? .manual : what == "sending" ? .sending : what == "waiting" ? .waiting : what == "replying" ? .replying : .ready
+        if what != "settings" { Chat.shared.preview(what) }
         manual = what == "manual"
         cancellable = what == "manual" || what == "sending"
         Keeper.shared.preview()
@@ -381,7 +443,7 @@ final class Talk: ObservableObject {
                    e("deepgram", "Deepgram", "1.0 s · ★★★★☆", "free credit · 38,333 min, once · 3 keys", en: true)]
         lang = "en"
         lastEngine = LastTake(road: .vox, used: "Deepgram EN", usedID: "deepgram", chosen: "Deepgram", chosenID: "deepgram", route: "Frankfurt", secs: 1.1)
-        let mac = [Target(kind: .mac, device: "MacBook Pro", key: "p1", name: "mac2_29-11_(a long session name, shown whole)", detail: "claude-code · busy",
+        let mac = [Target(kind: .mac, device: "MacBook Pro", key: "p1", name: "mac1_14-12_(talk mode chat)", detail: "claude-code · busy",
                           active: Date(), deliverable: true, reason: "")]
         folders = [DeviceFolder(name: "MacBook Pro", online: true, note: "", sessions: mac)]
         target = mac.first
