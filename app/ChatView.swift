@@ -476,8 +476,8 @@ struct ScaleButtons: View {
     @AppStorage(ChatScale.key) private var scale: Double = 1.0          // redraws the value read by Accessibility
     var body: some View {
         HStack(spacing: 6) {
+            ScaleKey(s: "−", label: "Smaller chat text", id: "chat-smaller", d: -1)      // Marko: "Minus is always first, of course."
             ScaleKey(s: "+", label: "Bigger chat text", id: "chat-bigger", d: +1)
-            ScaleKey(s: "−", label: "Smaller chat text", id: "chat-smaller", d: -1)
         }
         .help("Chat text size  ·  ⌘+ bigger  ·  ⌘− smaller")
     }

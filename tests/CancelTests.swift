@@ -13,50 +13,32 @@ enum CancelTests {
 
     // ------------------------------------------------------------ the microphone and speaker stay as chosen
     static func devices() {
-        let builtin = AudioDev(uid: "BuiltInMicrophoneDevice", name: "MacBook Pro Microphone", real: true)
-        let rode = AudioDev(uid: "rode", name: "RODE", real: true)
-        let new = AudioDev(uid: "new", name: "New Mic", real: true)
-        let loop = AudioDev(uid: "loop", name: "BlackHole", real: false)
-        let all = [loop, builtin, rode]
-        var t = Date(timeIntervalSince1970: 1000)
-        func look(_ c: inout DeviceChoice, _ list: [AudioDev], _ cur: String, _ plugged: Bool, other: String? = nil) -> String? {
-            t = t.addingTimeInterval(30)
-            return c.look(list: list, current: cur, plugged: plugged, otherPick: other, now: t)
-        }
-        var c = DeviceChoice()
-        c.launched(list: all, current: "rode")
-        check(look(&c, all, "rode", true) == nil && c.uid == "rode", "first run: the real device in use, nothing switched")
-        var v = DeviceChoice()
-        v.launched(list: all, current: "loop")
-        check(look(&v, all, "loop", true) == nil && v.uid == "BuiltInMicrophoneDevice", "first run on a loop: never the loop, nothing switched")
-        check(look(&c, all + [new], "new", true) == "rode", "a new microphone plugged in: back to the choice")
-        check(look(&c, all + [new], "rode", false) == nil, "and then quiet")
-        check(look(&c, [loop, builtin, new], "new", true) == "BuiltInMicrophoneDevice", "the choice unplugged: the built-in stands in")
-        check(c.note(list: [loop, builtin, new], current: "BuiltInMicrophoneDevice").contains("unplugged"), "and it says so")
-        let other = AudioDev(uid: "other", name: "Other", real: true)
-        check(look(&c, [loop, builtin, new, other], "other", true) == "BuiltInMicrophoneDevice", "another plug while away: the stand-in stays")
-        check(look(&c, all, "BuiltInMicrophoneDevice", true) == "rode", "the choice is back: returned to")
-        check(c.note(list: all, current: "rode") == "", "nothing to say on the choice")
-        check(look(&c, all, "BuiltInMicrophoneDevice", false) == nil && c.uid == "rode", "a change without a plug is left alone, not adopted")
-        check(c.note(list: all, current: "BuiltInMicrophoneDevice").contains("changed outside"), "and shown")
-        check(look(&c, all + [new], "new", true) == "BuiltInMicrophoneDevice", "a plug after it: what was in use is put back")
-        check(look(&c, all, "loop", false) == nil, "a recording switches to a loop: left alone")
-        check(look(&c, all + [new], "new", true) == "loop", "a plug during it: the loop stays")
-        check(look(&c, all, "rode", false) == nil, "the recording gives the choice back")
-        check(look(&c, all, "BuiltInMicrophoneDevice", false, other: "BuiltInMicrophoneDevice") == nil && c.uid == "BuiltInMicrophoneDevice", "a pick in another Mantra app is taken over")
-        c.pick(rode)
-        check(c.uid == "rode" && c.name == "RODE", "a pick in the settings")
-        check(look(&c, all + [new], "new", true) == "rode", "and it stays")
-        var l = DeviceChoice(uid: "rode", name: "RODE")
-        l.launched(list: all, current: "BuiltInMicrophoneDevice")
-        check(look(&l, all, "BuiltInMicrophoneDevice", true) == "rode", "at the start the choice is put back")
-        var r = DeviceChoice(uid: "rode", name: "RODE")
-        r.launched(list: all, current: "loop")
-        check(look(&r, all, "loop", true) == nil, "at the start a loop in use stays")
-        var f = DeviceChoice(); f.pick(rode)
-        var n = 0, when = Date(timeIntervalSince1970: 5000)
-        for _ in 0..<10 { when = when.addingTimeInterval(1); if f.look(list: all + [new], current: "new", plugged: true, now: when) != nil { n += 1 } }
-        check(n == 4, "no tug of war with another program: four times, then it yields")
+        let builtin = AudioDev(uid: "BuiltInSpeakerDevice", name: "MacBook Pro Speakers", real: true)
+        let adam = AudioDev(uid: "adam", name: "ADAM Audio D3V", real: true)
+        let cq = AudioDev(uid: "cq", name: "CQ12T", real: true)
+        let agg = AudioDev(uid: "agg", name: "Aggregate", real: false)
+        let all = [builtin, adam, cq]
+        var c = DeviceChoice(uid: "cq", name: "CQ12T")                  // a saved choice from before
+        c.launched(list: all, current: "adam")
+        check(c.uid == "adam", "v31 launch: the Mac's current default is the choice, the saved one is not applied")
+        check(c.look(list: all, current: "adam") == nil, "and nothing is switched")
+        check(c.look(list: all + [agg], current: "adam") == nil, "a helper device appears: nothing happens")
+        check(c.look(list: all, current: "BuiltInSpeakerDevice") == .adopted("BuiltInSpeakerDevice") && c.uid == "BuiltInSpeakerDevice", "his pick in the Sound menu is adopted")
+        check(c.look(list: all, current: "adam") == .adopted("adam") && c.uid == "adam", "and the next pick too")
+        check(c.look(list: [builtin, cq], current: "BuiltInSpeakerDevice") == .away("BuiltInSpeakerDevice") && c.uid == "adam", "ADAM unplugged: macOS's fallback is left alone, not adopted")
+        check(c.note(list: [builtin, cq], current: "BuiltInSpeakerDevice").contains("away"), "and the status line says so")
+        check(c.look(list: [builtin, cq], current: "BuiltInSpeakerDevice") == nil, "no stand-in, nothing switched")
+        check(c.look(list: all, current: "BuiltInSpeakerDevice") == .back("adam"), "ADAM back: put back once")
+        check(c.look(list: all, current: "adam") == nil, "then quiet")
+        _ = c.look(list: [builtin, cq], current: "BuiltInSpeakerDevice")
+        check(c.look(list: [builtin, cq], current: "cq") == .adopted("cq") && c.uid == "cq", "a pick while ADAM is away is adopted")
+        check(c.look(list: all, current: "cq") == nil && c.uid == "cq", "and ADAM coming back does not take it over")
+        var p = DeviceChoice(); p.pick(adam)
+        check(p.look(list: all, current: "adam") == nil && p.note(list: all, current: "adam") == "", "a pick in the gear")
+        var f = DeviceChoice(uid: "adam", name: "ADAM Audio D3V")
+        var n = 0
+        for k in 0..<10 { if case .back = f.look(list: k % 2 == 0 ? [builtin] : all, current: "BuiltInSpeakerDevice") { n += 1 } }
+        check(n == 5 && f.uid == "adam", "only ever back after a return, never a tug of war")
     }
 
     // ------------------------------------------------------------ the truth about the engine

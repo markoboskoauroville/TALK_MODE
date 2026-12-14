@@ -9,7 +9,7 @@ import AppKit
 import Carbon
 import SwiftUI
 
-let VERSION = 30
+let VERSION = 31
 let APP_NAME = "Talk Mode (Mantra)"
 
 enum Ink {

@@ -1,5 +1,6 @@
-// Keeper.swift (v23): keeps the Mac's input and output on the devices chosen in Talk Mode's settings, while Talk Mode
-// runs. Nothing is pinned inside the audio engine (v20): the Mac's DEFAULT devices are put back, so the spoken answers
+// Keeper.swift (v23, v31): follows Marko's LAST pick of the Mac's input and output (DeviceChoice.swift; v31 never a stand-in,
+// never a saved device at launch, every step in ~/.mantra/talkmode_keeper.log). Before v31 it kept the devices chosen in
+// Talk Mode's settings, while Talk Mode runs. Nothing is pinned inside the audio engine (v20): the Mac's DEFAULT devices are put back, so the spoken answers
 // (they play on the default output) and every app that follows the system stay on them. The rule: app/DeviceChoice.swift.
 // The kit (SystemAudio.swift) is used unchanged; restores are not written into its shared Undo record.
 import AppKit
@@ -14,8 +15,6 @@ final class Keeper: ObservableObject {
     @Published private(set) var inputs: [SystemAudio.Device] = []        // what the settings offer
     @Published private(set) var outputs: [SystemAudio.Device] = []
 
-    private var realSet: Set<String>?
-    private var lastPlug = Date.distantPast
     private var pending: DispatchWorkItem?
     private var timer: Timer?
 
@@ -29,13 +28,26 @@ final class Keeper: ObservableObject {
         AudioDev(uid: d.uid, name: d.name, real: !d.virtual && !(input && Devices.isCamera(d.name)))
     }
 
+    /// v31: every step with its reason, ~/.mantra/talkmode_keeper.log
+    static func log(_ line: String) {
+        NSLog("[Keeper] %@", line)
+        let u = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".mantra/talkmode_keeper.log")
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; f.timeZone = .current
+        let d = (f.string(from: Date()) + " " + line + "\n").data(using: .utf8)!
+        if let h = try? FileHandle(forWritingTo: u) { h.seekToEndOfFile(); h.write(d); try? h.close() }
+        else { try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true); try? d.write(to: u) }
+    }
+
     func start() {
+        // v31 (Marko: "when it opens, it basically checks the audio device, which is default, and picks it up"): nothing saved is applied
         let all = SystemAudio.devices()
         for isInput in [true, false] {
             let list = all.filter { isInput ? $0.inputs > 0 : $0.outputs > 0 }
-            let cur = list.first { $0.id == SystemAudio.defaultID(input: isInput) }?.uid
+            let cur = list.first { $0.id == SystemAudio.defaultID(input: isInput) }
             let devs = list.map { Keeper.dev($0, input: isInput) }
-            if isInput { input.launched(list: devs, current: cur) } else { output.launched(list: devs, current: cur) }
+            if isInput { input.launched(list: devs, current: cur?.uid); save(input, "Input") }
+            else { output.launched(list: devs, current: cur?.uid); save(output, "Output") }
+            Keeper.log("launch: \(isInput ? "input" : "output") is \(cur?.name ?? "none") (the Mac's default, adopted)")
         }
         for sel in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
             var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -43,7 +55,7 @@ final class Keeper: ObservableObject {
         }
         let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.look() }
         RunLoop.main.add(t, forMode: .common); timer = t
-        look(launch: true)
+        look()
     }
 
     /// several notifications come together: one look, a moment later
@@ -54,34 +66,26 @@ final class Keeper: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: w)
     }
 
-    /// the device another Mantra app's picker just made the Mac's (the kit's shared record)
-    private func otherPick(input isInput: Bool, current: SystemAudio.Device?) -> String? {
-        let s = SystemAudio.readState()
-        guard let c = current, let by = s["last_change_by"], by != APP_NAME, by != ProcessInfo.processInfo.processName,
-              let line = s["last_change"], line.hasPrefix(isInput ? "Input:" : "Output:"), line.hasSuffix("→ " + c.name),
-              let t = s["last_change_time"], let when = ISO8601DateFormatter().date(from: t),
-              Date().timeIntervalSince(when) < 5 else { return nil }
-        return c.uid
-    }
-
-    private func look(launch: Bool = false) {
+    private func look() {
         let all = SystemAudio.devices()
-        // only real devices count as a plug: the engine's own private aggregate and loops that apps add do not
-        let real = Set(all.filter { !$0.virtual }.map(\.uid))
-        if let before = realSet, before != real { lastPlug = Date() }
-        realSet = real
-        let plugged = launch || Date().timeIntervalSince(lastPlug) < 5
         for isInput in [true, false] {
+            let word = isInput ? "input" : "output"
             let list = all.filter { isInput ? $0.inputs > 0 : $0.outputs > 0 }
             let devs = list.map { Keeper.dev($0, input: isInput) }
             let id = SystemAudio.defaultID(input: isInput)
             let cur = list.first { $0.id == id }
             var choice = isInput ? input : output
-            let back = choice.look(list: devs, current: cur?.uid, plugged: plugged, otherPick: otherPick(input: isInput, current: cur))
             var nowUID = cur?.uid
-            if let back, let d = list.first(where: { $0.uid == back }) {
-                if put(d, input: isInput, instead: id) { nowUID = d.uid }
-                NSLog("[Keeper] %@ put back: %@ -> %@", isInput ? "input" : "output", cur?.name ?? "none", d.name)
+            func nm(_ u: String) -> String { list.first { $0.uid == u }?.name ?? u }
+            switch choice.look(list: devs, current: cur?.uid) {
+            case .adopted(let u)?: Keeper.log("\(word): \(nm(u)) became the default without Talk Mode: adopted as the choice")
+            case .away(let u)?: Keeper.log("\(word): \(choice.name) went away; macOS chose \(nm(u)): left alone, not adopted")
+            case .back(let u)?:
+                if let d = list.first(where: { $0.uid == u }), put(d, input: isInput, instead: id) {
+                    nowUID = d.uid
+                    Keeper.log("\(word) PUT BACK: \(cur?.name ?? "none") -> \(d.name) (the choice came back and nothing else was picked while it was away)")
+                }
+            case nil: break
             }
             let note = choice.note(list: devs, current: nowUID)
             let offered = list.filter { Keeper.dev($0, input: isInput).real }
@@ -119,6 +123,7 @@ final class Keeper: ObservableObject {
         save(c, isInput ? "Input" : "Output")
         if isInput { input = c; inputNote = "" } else { output = c; outputNote = "" }
         SystemAudio.choose(d, input: isInput, by: APP_NAME)
+        Keeper.log("\(isInput ? "input" : "output"): \(d.name) picked in Talk Mode's gear")
         soon()
     }
 
